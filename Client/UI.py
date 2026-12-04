@@ -1,3 +1,4 @@
+
 import asyncio
 import json
 import os
@@ -11,18 +12,11 @@ from aiohttp import web, WSMsgType
 # ==========================================
 # CONFIGURATION
 # ==========================================
-# GIAO THUC (dong bo voi Car_Controller.py)
-#   Trinh duyet -> PC  : {"cmd": "len|xuong|trai|phai|dung"}
-#   PC -> ESP          : {"cmd": ...}   (PC loc/kiem tra, bo cac truong thua)
-#   ESP -> PC -> Web   : {"type":"ack"|"error"|"failsafe", ...}
-#   PC -> Web          : {"type":"link","esp":true|false,"msg":"..."}
 
 ESP_URL = "ws://192.168.4.1:80/ws"
 
 UI_HOST = "127.0.0.1"
 UI_PORT = 8000
-
-VALID_CMDS = {"len", "xuong", "trai", "phai", "dung"}
 
 esp = None
 uis = set()
@@ -83,17 +77,6 @@ HTML = """
             border: none;
         }
 
-        button.active {
-            outline: 4px solid #2ecc71;
-            outline-offset: -4px;
-            background: #3498db;
-            color: white;
-        }
-
-        .stop.active {
-            background: #c0392b;
-        }
-
         #log {
             background: #111;
             color: #0f0;
@@ -143,25 +126,17 @@ HTML = """
 
     function addLog(message) {
         const time = new Date().toLocaleTimeString();
-        logElement.textContent += "[" + time + "] " + message + "\\n";
+
+        logElement.textContent +=
+            "[" + time + "] " + message + "\\n";
+
         logElement.scrollTop = logElement.scrollHeight;
     }
 
-    function setEsp(connected) {
-        espStatus.textContent = connected ? "Đã kết nối" : "Mất kết nối";
-    }
-
-    function highlight(cmd) {
-        ["len", "xuong", "trai", "phai", "dung"].forEach((c) => {
-            document.getElementById("btn-" + c).classList.toggle("active", c === cmd);
-        });
-    }
-
-    // ==========================================
-    // WEBSOCKET TỚI MÁY TÍNH
-    // ==========================================
     function connectUI() {
-        ws = new WebSocket("ws://" + location.host + "/ws/ui");
+        ws = new WebSocket(
+            "ws://" + location.host + "/ws/ui"
+        );
 
         ws.onopen = () => {
             uiStatus.textContent = "Đã kết nối";
@@ -192,34 +167,6 @@ HTML = """
 
             } catch (error) {
                 addLog("Lỗi dữ liệu: " + event.data);
-                return;
-            }
-
-            switch (data.type) {
-                case "link":
-                    setEsp(!!data.esp);
-                    if (data.msg) addLog(data.msg);
-                    break;
-
-                case "ack":
-                    addLog("ESP32 đã nhận lệnh: " + data.cmd);
-                    break;
-
-                case "failsafe":
-                    // ESP32 tự dừng vì mất keepalive -> đồng bộ lại giao diện
-                    manualCmd = "dung";
-                    lastCmd = "dung";
-                    highlight("dung");
-                    addLog("FAILSAFE: " + (data.msg || "xe đã dừng"));
-                    break;
-
-                case "error":
-                    addLog("Lỗi: " + (data.msg || "không rõ") +
-                           (data.cmd ? " (" + data.cmd + ")" : ""));
-                    break;
-
-                default:
-                    addLog("Gói tin lạ: " + event.data);
             }
         };
 
@@ -236,53 +183,10 @@ HTML = """
         };
     }
 
-    function sendJSON(data) {
-        if (!ws || ws.readyState !== WebSocket.OPEN) return false;
-        ws.send(JSON.stringify(data));
-        return true;
-    }
-
-    // Bấm nút trên màn hình: đặt lệnh "giữ" (nhấn LÊN là chạy tới khi nhấn DỪNG)
     function sendCommand(command) {
-        manualCmd = command;
-        tick();
-    }
-
-    // ==========================================
-    // TAY CẦM (Gamepad API)
-    // Mapping chuẩn: A0 B1 ... D-pad: lên 12, xuống 13, trái 14, phải 15
-    // ==========================================
-    const PAD_DEADZONE = 0.3;
-
-    function dz(v) {
-        return Math.abs(v) < 0.12 ? 0 : v;
-    }
-
-    function getPad() {
-        const pads = navigator.getGamepads ? navigator.getGamepads() : [];
-        for (const p of pads) {
-            if (p && p.connected) return p;
-        }
-        return null;
-    }
-
-    function readPad() {
-        const p = getPad();
-
-        if (!p) {
-            if (lastPadId !== null) {
-                lastPadId = null;
-                padStatus.textContent = "Mất tay cầm";
-                addLog("Mất tay cầm");
-            }
-            return "dung";
-        }
-
-        if (lastPadId !== p.id) {
-            lastPadId = p.id;
-            padStatus.textContent = p.id.slice(0, 40) +
-                (p.mapping === "standard" ? "" : " (mapping không chuẩn)");
-            addLog("Tay cầm: " + p.id);
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+            addLog("Giao diện chưa kết nối");
+            return;
         }
 
         const data = {
@@ -552,33 +456,22 @@ async def ws_ui(request):
         async for msg in ws:
 
             if msg.type == WSMsgType.TEXT:
+                log("UI ->", msg.data)
+
+                if esp is None or esp.closed:
+                    await ws.send_json({
+                        "status": "ESP32 chưa kết nối"
+                    })
+                    continue
+
                 try:
-                    data = json.loads(msg.data)
-                    cmd = data.get("cmd") if isinstance(data, dict) else None
-                except Exception:
-                    cmd = None
+                    await esp.send_str(msg.data)
 
-                if cmd not in VALID_CMDS:
-                    await ws.send_json({
-                        "type": "error",
-                        "msg": "lệnh không hợp lệ",
-                        "cmd": cmd
-                    })
-                    continue
+                except Exception as e:
+                    log("SEND ESP32 ERROR:", repr(e))
 
-                if not esp_online():
                     await ws.send_json({
-                        "type": "error",
-                        "msg": "ESP32 chưa kết nối",
-                        "cmd": cmd
-                    })
-                    continue
-
-                if not await send_to_esp(cmd):
-                    await ws.send_json({
-                        "type": "error",
-                        "msg": "không gửi được lệnh tới ESP32",
-                        "cmd": cmd
+                        "status": "Không gửi được lệnh tới ESP32"
                     })
 
             elif msg.type == WSMsgType.ERROR:
@@ -589,10 +482,6 @@ async def ws_ui(request):
         uis.discard(ws)
 
         log("UI DISCONNECTED | TOTAL:", len(uis))
-
-        # Khong con giao dien nao -> dung xe ngay (khong cho ESP32 timeout)
-        if not uis:
-            await send_to_esp("dung")
 
     return ws
 
@@ -631,7 +520,9 @@ async def esp_loop():
 
                     log("ESP32 CONNECTED")
 
-                    await broadcast(link_msg("ESP32 đã kết nối"))
+                    await broadcast({
+                        "status": "ESP32 da ket noi"
+                    })
 
                     async for msg in ws:
 
@@ -640,10 +531,6 @@ async def esp_loop():
 
                             try:
                                 data = json.loads(msg.data)
-
-                                if not isinstance(data, dict):
-                                    raise ValueError("not an object")
-
                                 await broadcast(data)
 
                             except Exception as e:
@@ -669,7 +556,9 @@ async def esp_loop():
             if connected:
                 log("ESP32 DISCONNECTED")
 
-                await broadcast(link_msg("ESP32 mất kết nối"))
+                await broadcast({
+                    "status": "ESP32 mat ket noi"
+                })
 
             await asyncio.sleep(2)
 
@@ -682,9 +571,14 @@ async def background(app):
 
     async def status_loop():
         while True:
+            connected = (
+                esp is not None
+                and not esp.closed
+            )
+
             log(
                 "STATUS | ESP32:",
-                esp_online(),
+                connected,
                 "| UI CLIENTS:",
                 len(uis)
             )
@@ -700,7 +594,7 @@ async def background(app):
     asyncio.get_running_loop().call_later(
         1,
         webbrowser.open,
-        "http://127.0.0.1:%d" % UI_PORT
+        "http://127.0.0.1:8000"
     )
 
     yield
