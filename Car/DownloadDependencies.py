@@ -1,7 +1,7 @@
 import network, mip, time
 
-SSID = "Khang Henry"
-PASSWORD = "Khanglam"
+SSID = "Ten wifi"
+PASSWORD = "Mk"
 
 def log(*a):
     print("[%5.1fs]" % (time.ticks_ms() / 1000), *a)
