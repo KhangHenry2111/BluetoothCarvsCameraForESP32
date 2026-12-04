@@ -1,4 +1,3 @@
-
 import asyncio
 import json
 import time
@@ -11,11 +10,18 @@ from aiohttp import web, WSMsgType
 # ==========================================
 # CONFIGURATION
 # ==========================================
+# GIAO THUC (dong bo voi Car_Controller.py)
+#   Trinh duyet -> PC  : {"cmd": "len|xuong|trai|phai|dung"}
+#   PC -> ESP          : {"cmd": ...}   (PC loc/kiem tra, bo cac truong thua)
+#   ESP -> PC -> Web   : {"type":"ack"|"error"|"failsafe", ...}
+#   PC -> Web          : {"type":"link","esp":true|false,"msg":"..."}
 
 ESP_URL = "ws://192.168.4.1:80/ws"
 
 UI_HOST = "127.0.0.1"
 UI_PORT = 8000
+
+VALID_CMDS = {"len", "xuong", "trai", "phai", "dung"}
 
 esp = None
 uis = set()
@@ -124,53 +130,87 @@ HTML = """
     const logElement = document.getElementById("log");
     const uiStatus = document.getElementById("uiStatus");
     const espStatus = document.getElementById("espStatus");
+    const padStatus = document.getElementById("padStatus");
+
+    const KEEPALIVE_MS = 300;   // phải nhỏ hơn CMD_TIMEOUT_MS bên ESP32 (1000ms)
 
     let ws = null;
 
+    // Trạng thái lệnh: nút bấm (manual) và tay cầm (pad) được gộp lại thành 1 lệnh duy nhất
+    let manualCmd = "dung";
+    let padCmd = "dung";
+    let lastCmd = null;
+    let lastSent = 0;
+    let lastPadId = null;
+
     function addLog(message) {
         const time = new Date().toLocaleTimeString();
-
-        logElement.textContent +=
-            "[" + time + "] " + message + "\\n";
-
+        logElement.textContent += "[" + time + "] " + message + "\\n";
         logElement.scrollTop = logElement.scrollHeight;
     }
 
+    function setEsp(connected) {
+        espStatus.textContent = connected ? "Đã kết nối" : "Mất kết nối";
+    }
+
+    function highlight(cmd) {
+        ["len", "xuong", "trai", "phai", "dung"].forEach((c) => {
+            document.getElementById("btn-" + c).classList.toggle("active", c === cmd);
+        });
+    }
+
+    // ==========================================
+    // WEBSOCKET TỚI MÁY TÍNH
+    // ==========================================
     function connectUI() {
-        ws = new WebSocket(
-            "ws://" + location.host + "/ws/ui"
-        );
+        ws = new WebSocket("ws://" + location.host + "/ws/ui");
 
         ws.onopen = () => {
             uiStatus.textContent = "Đã kết nối";
             addLog("Đã kết nối giao diện");
+            lastCmd = null;   // buộc gửi lại lệnh hiện tại
         };
 
         ws.onmessage = (event) => {
+            let data;
             try {
-                const data = JSON.parse(event.data);
-
-                if (data.status) {
-                    addLog(data.status);
-
-                    if (data.status.includes("ESP32 da ket noi")) {
-                        espStatus.textContent = "Đã kết nối";
-                    }
-
-                    if (data.status.includes("ESP32 mat ket noi")) {
-                        espStatus.textContent = "Mất kết nối";
-                    }
-                }
-
+                data = JSON.parse(event.data);
             } catch (error) {
                 addLog("Lỗi dữ liệu: " + event.data);
+                return;
+            }
+
+            switch (data.type) {
+                case "link":
+                    setEsp(!!data.esp);
+                    if (data.msg) addLog(data.msg);
+                    break;
+
+                case "ack":
+                    addLog("ESP32 đã nhận lệnh: " + data.cmd);
+                    break;
+
+                case "failsafe":
+                    // ESP32 tự dừng vì mất keepalive -> đồng bộ lại giao diện
+                    manualCmd = "dung";
+                    lastCmd = "dung";
+                    highlight("dung");
+                    addLog("FAILSAFE: " + (data.msg || "xe đã dừng"));
+                    break;
+
+                case "error":
+                    addLog("Lỗi: " + (data.msg || "không rõ") +
+                           (data.cmd ? " (" + data.cmd + ")" : ""));
+                    break;
+
+                default:
+                    addLog("Gói tin lạ: " + event.data);
             }
         };
 
         ws.onclose = () => {
             uiStatus.textContent = "Mất kết nối";
             addLog("Mất kết nối giao diện");
-
             setTimeout(connectUI, 2000);
         };
 
@@ -179,47 +219,26 @@ HTML = """
         };
     }
 
-    function sendCommand(command) {
-        if (!ws || ws.readyState !== WebSocket.OPEN) {
-            addLog("Giao diện chưa kết nối");
-            return;
-        }
-
-        const data = {
-            cmd: command
-        };
-
+    function sendJSON(data) {
+        if (!ws || ws.readyState !== WebSocket.OPEN) return false;
         ws.send(JSON.stringify(data));
+        return true;
+    }
 
-        addLog("Gửi lệnh: " + command);
+    // Bấm nút trên màn hình: đặt lệnh "giữ" (nhấn LÊN là chạy tới khi nhấn DỪNG)
+    function sendCommand(command) {
+        manualCmd = command;
+        tick();
     }
 
     // ==========================================
-    // TAY CẦM (Gamepad API - đọc ngay trên trang web)
-    // Mapping chuẩn: A0 B1 X2 Y3 LB4 RB5 LT6 RT7 Back8 Start9 L3 10 R3 11
-    //                D-pad: lên 12, xuống 13, trái 14, phải 15
+    // TAY CẦM (Gamepad API)
+    // Mapping chuẩn: A0 B1 ... D-pad: lên 12, xuống 13, trái 14, phải 15
     // ==========================================
-    const PAD_BTN = ["A", "B", "X", "Y", "LB", "RB", "LT", "RT", "Back", "Start", "L3", "R3"];
     const PAD_DEADZONE = 0.3;
-    const PAD_KEEPALIVE = 300;
-    const padStatus = document.getElementById("padStatus");
-
-    let lastCmd = null;
-    let lastSent = 0;
-    let lastPadId = null;
 
     function dz(v) {
         return Math.abs(v) < 0.12 ? 0 : v;
-    }
-
-    function r2(n) {
-        return Math.round(n * 100) / 100;
-    }
-
-    function highlight(cmd) {
-        ["len", "xuong", "trai", "phai", "dung"].forEach((c) => {
-            document.getElementById("btn-" + c).classList.toggle("active", c === cmd);
-        });
     }
 
     function getPad() {
@@ -230,12 +249,7 @@ HTML = """
         return null;
     }
 
-    function sendJSON(data) {
-        if (!ws || ws.readyState !== WebSocket.OPEN) return;
-        ws.send(JSON.stringify(data));
-    }
-
-    function pollPad() {
+    function readPad() {
         const p = getPad();
 
         if (!p) {
@@ -244,12 +258,7 @@ HTML = """
                 padStatus.textContent = "Mất tay cầm";
                 addLog("Mất tay cầm");
             }
-            if (lastCmd !== null && lastCmd !== "dung") {
-                sendJSON({ cmd: "dung" });
-                lastCmd = "dung";
-                highlight("dung");
-            }
-            return;
+            return "dung";
         }
 
         if (lastPadId !== p.id) {
@@ -260,46 +269,47 @@ HTML = """
         }
 
         const b = (i) => (p.buttons[i] && p.buttons[i].pressed ? 1 : 0);
-        const v = (i) => (p.buttons[i] ? p.buttons[i].value : 0);
 
         const lx = dz(p.axes[0] || 0), ly = dz(p.axes[1] || 0);
-        const rx = dz(p.axes[2] || 0), ry = dz(p.axes[3] || 0);
         const dx = b(15) - b(14);   // phải - trái
         const dy = b(12) - b(13);   // lên - xuống
 
-        const btn = [];
-        for (let i = 0; i < PAD_BTN.length; i++) {
-            if (b(i)) btn.push(PAD_BTN[i]);
+        // Nút A hoặc B = dừng khẩn cấp (xoá luôn lệnh từ nút bấm)
+        if (b(0) || b(1)) {
+            manualCmd = "dung";
+            return "dung";
         }
 
-        let cmd = "dung";
-        if (dy === 1) cmd = "len";
-        else if (dy === -1) cmd = "xuong";
-        else if (dx === -1) cmd = "trai";
-        else if (dx === 1) cmd = "phai";
-        else if (Math.max(Math.abs(lx), Math.abs(ly)) > PAD_DEADZONE) {
-            if (Math.abs(ly) >= Math.abs(lx)) cmd = ly < 0 ? "len" : "xuong";
-            else cmd = lx < 0 ? "trai" : "phai";
+        if (dy === 1) return "len";
+        if (dy === -1) return "xuong";
+        if (dx === -1) return "trai";
+        if (dx === 1) return "phai";
+
+        if (Math.max(Math.abs(lx), Math.abs(ly)) > PAD_DEADZONE) {
+            if (Math.abs(ly) >= Math.abs(lx)) return ly < 0 ? "len" : "xuong";
+            return lx < 0 ? "trai" : "phai";
         }
 
-        // Nút A hoặc B = dừng khẩn cấp
-        if (b(0) || b(1)) cmd = "dung";
+        return "dung";
+    }
+
+    // ==========================================
+    // VÒNG LẶP CHÍNH: gộp nguồn lệnh + gửi keepalive
+    // Tay cầm đang điều khiển (khác "dung") thì ưu tiên; ngược lại dùng lệnh từ nút bấm.
+    // ==========================================
+    function tick() {
+        padCmd = readPad();
+        const cmd = padCmd !== "dung" ? padCmd : manualCmd;
 
         highlight(cmd);
 
         const now = Date.now();
-        if (cmd !== lastCmd || now - lastSent > PAD_KEEPALIVE) {
-            sendJSON({
-                cmd: cmd,
-                lx: r2(lx), ly: r2(-ly),
-                rx: r2(rx), ry: r2(-ry),
-                lt: r2(v(6)), rt: r2(v(7)),
-                dpad: [dx, dy],
-                btn: btn
-            });
-            if (cmd !== lastCmd) addLog("Tay cầm -> " + cmd);
-            lastCmd = cmd;
-            lastSent = now;
+        if (cmd !== lastCmd || now - lastSent > KEEPALIVE_MS) {
+            if (sendJSON({ cmd: cmd })) {
+                if (cmd !== lastCmd) addLog("Gửi lệnh: " + cmd);
+                lastCmd = cmd;
+                lastSent = now;
+            }
         }
     }
 
@@ -307,7 +317,7 @@ HTML = """
         addLog("Phát hiện tay cầm: " + e.gamepad.id);
     });
 
-    setInterval(pollPad, 33);
+    setInterval(tick, 33);
 
     connectUI();
 </script>
@@ -347,6 +357,26 @@ async def broadcast(data):
         uis.discard(ws)
 
 
+def esp_online():
+    return esp is not None and not esp.closed
+
+
+def link_msg(msg=None):
+    return {"type": "link", "esp": esp_online(), "msg": msg}
+
+
+async def send_to_esp(cmd):
+    """Gui {"cmd": ...} toi ESP32. Tra ve True neu gui duoc."""
+    if not esp_online():
+        return False
+    try:
+        await esp.send_str(json.dumps({"cmd": cmd}))
+        return True
+    except Exception as e:
+        log("SEND ESP32 ERROR:", repr(e))
+        return False
+
+
 # ==========================================
 # HTTP PAGE
 # ==========================================
@@ -373,39 +403,41 @@ async def ws_ui(request):
 
     log("UI CONNECTED | TOTAL:", len(uis))
 
-    await ws.send_json({
-        "status": "Đã kết nối máy tính"
-    })
-
-    if esp is not None and not esp.closed:
-        await ws.send_json({
-            "status": "ESP32 da ket noi"
-        })
-    else:
-        await ws.send_json({
-            "status": "ESP32 chua ket noi"
-        })
+    await ws.send_json(link_msg(
+        "ESP32 đã kết nối" if esp_online() else "ESP32 chưa kết nối"
+    ))
 
     try:
         async for msg in ws:
 
             if msg.type == WSMsgType.TEXT:
-                log("UI ->", msg.data)
+                try:
+                    data = json.loads(msg.data)
+                    cmd = data.get("cmd") if isinstance(data, dict) else None
+                except Exception:
+                    cmd = None
 
-                if esp is None or esp.closed:
+                if cmd not in VALID_CMDS:
                     await ws.send_json({
-                        "status": "ESP32 chưa kết nối"
+                        "type": "error",
+                        "msg": "lệnh không hợp lệ",
+                        "cmd": cmd
                     })
                     continue
 
-                try:
-                    await esp.send_str(msg.data)
-
-                except Exception as e:
-                    log("SEND ESP32 ERROR:", repr(e))
-
+                if not esp_online():
                     await ws.send_json({
-                        "status": "Không gửi được lệnh tới ESP32"
+                        "type": "error",
+                        "msg": "ESP32 chưa kết nối",
+                        "cmd": cmd
+                    })
+                    continue
+
+                if not await send_to_esp(cmd):
+                    await ws.send_json({
+                        "type": "error",
+                        "msg": "không gửi được lệnh tới ESP32",
+                        "cmd": cmd
                     })
 
             elif msg.type == WSMsgType.ERROR:
@@ -416,6 +448,10 @@ async def ws_ui(request):
         uis.discard(ws)
 
         log("UI DISCONNECTED | TOTAL:", len(uis))
+
+        # Khong con giao dien nao -> dung xe ngay (khong cho ESP32 timeout)
+        if not uis:
+            await send_to_esp("dung")
 
     return ws
 
@@ -454,9 +490,7 @@ async def esp_loop():
 
                     log("ESP32 CONNECTED")
 
-                    await broadcast({
-                        "status": "ESP32 da ket noi"
-                    })
+                    await broadcast(link_msg("ESP32 đã kết nối"))
 
                     async for msg in ws:
 
@@ -465,6 +499,10 @@ async def esp_loop():
 
                             try:
                                 data = json.loads(msg.data)
+
+                                if not isinstance(data, dict):
+                                    raise ValueError("not an object")
+
                                 await broadcast(data)
 
                             except Exception as e:
@@ -489,9 +527,7 @@ async def esp_loop():
             if connected:
                 log("ESP32 DISCONNECTED")
 
-                await broadcast({
-                    "status": "ESP32 mat ket noi"
-                })
+                await broadcast(link_msg("ESP32 mất kết nối"))
 
             await asyncio.sleep(2)
 
@@ -504,14 +540,9 @@ async def background(app):
 
     async def status_loop():
         while True:
-            connected = (
-                esp is not None
-                and not esp.closed
-            )
-
             log(
                 "STATUS | ESP32:",
-                connected,
+                esp_online(),
                 "| UI CLIENTS:",
                 len(uis)
             )
@@ -526,7 +557,7 @@ async def background(app):
     asyncio.get_running_loop().call_later(
         1,
         webbrowser.open,
-        "http://127.0.0.1:8000"
+        "http://127.0.0.1:%d" % UI_PORT
     )
 
     yield
