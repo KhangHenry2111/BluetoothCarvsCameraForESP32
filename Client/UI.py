@@ -1,4 +1,3 @@
-
 import asyncio
 import json
 import os
@@ -18,10 +17,27 @@ ESP_URL = "ws://192.168.4.1:80/ws"
 UI_HOST = "127.0.0.1"
 UI_PORT = 8000
 
+# Đặt None để tắt ping/pong phía PC
+ESP_HEARTBEAT = 15
+ESP_MAX_MSG_SIZE = 64 * 1024
+
+# Gửi lại lệnh đang giữ mỗi KEEPALIVE_S giây (ESP32 tự dừng nếu 1s không nhận lệnh)
+KEEPALIVE_S = 0.3
+
+# Tay cầm: hysteresis + giới hạn tần suất đổi lệnh
+ON_THRESHOLD = 0.6      # đẩy cần quá mức này mới bắt đầu chạy
+OFF_THRESHOLD = 0.4     # trả cần dưới mức này mới dừng (tăng nếu cần bị drift)
+MIN_INTERVAL = 0.12     # giây, giữa hai lệnh đổi hướng (lệnh "dung" luôn gửi ngay)
+
+VALID_COMMANDS = {"len", "xuong", "trai", "phai", "dung"}
+
 esp = None
 uis = set()
 controller_status = "Chưa kết nối"
 controller_last_command = None
+
+active_cmd = "dung"     # lệnh cuối đã gửi tới ESP32 (từ giao diện hoặc tay cầm)
+last_send = 0.0
 
 
 # ==========================================
@@ -300,7 +316,13 @@ async def set_controller_status(status):
     })
 
 
-async def send_motor_command(command):
+# ==========================================
+# SEND COMMAND TO ESP32 (dùng chung cho giao diện, tay cầm, keepalive)
+# ==========================================
+
+async def send_motor_command(command, source="PC", quiet=False):
+    global active_cmd, last_send
+
     if esp is None or esp.closed:
         return False
 
@@ -309,14 +331,35 @@ async def send_motor_command(command):
             "cmd": command
         }))
     except Exception as e:
-        log("SEND CONTROLLER COMMAND ERROR:", repr(e))
+        log("SEND COMMAND ERROR:", repr(e))
         return False
 
-    log("CONTROLLER -> ESP32:", command)
+    active_cmd = command
+    last_send = time.monotonic()
+
+    if not quiet:
+        log(source, "-> ESP32:", command)
+
     return True
 
 
-def get_controller_command(joystick):
+async def keepalive_loop():
+    # Khi đang giữ một hướng, gửi lại lệnh đó để ESP32 không kích hoạt failsafe
+    while True:
+        await asyncio.sleep(0.1)
+
+        if (
+            active_cmd != "dung"
+            and time.monotonic() - last_send >= KEEPALIVE_S
+        ):
+            await send_motor_command(active_cmd, quiet=True)
+
+
+# ==========================================
+# CONTROLLER
+# ==========================================
+
+def get_controller_command(joystick, current):
     x_axis = joystick.get_axis(0) if joystick.get_numaxes() > 0 else 0
     y_axis = joystick.get_axis(1) if joystick.get_numaxes() > 1 else 0
 
@@ -332,9 +375,11 @@ def get_controller_command(joystick):
         if hat_x > 0:
             return "phai"
 
-    deadzone = 0.5
+    # Hysteresis: đang dừng thì cần đẩy mạnh hơn mới chạy,
+    # đang chạy thì phải trả cần thấp hơn mới dừng
+    threshold = OFF_THRESHOLD if current != "dung" else ON_THRESHOLD
 
-    if max(abs(x_axis), abs(y_axis)) < deadzone:
+    if max(abs(x_axis), abs(y_axis)) < threshold:
         return "dung"
 
     if abs(y_axis) >= abs(x_axis):
@@ -368,6 +413,7 @@ async def controller_loop():
         return
 
     joystick = None
+    ctl_last_sent = 0.0
 
     try:
         while True:
@@ -392,16 +438,25 @@ async def controller_loop():
                             "| HATS:", joystick.get_numhats()
                         )
 
-                    command = get_controller_command(joystick)
+                    command = get_controller_command(
+                        joystick,
+                        controller_last_command or "dung"
+                    )
 
             except pygame.error as e:
                 joystick = None
                 await set_controller_status("Lỗi đọc controller")
                 log("CONTROLLER READ ERROR:", repr(e))
 
-            if command != controller_last_command:
-                if await send_motor_command(command):
+            now = time.monotonic()
+
+            if command != controller_last_command and (
+                command == "dung"
+                or now - ctl_last_sent >= MIN_INTERVAL
+            ):
+                if await send_motor_command(command, "CONTROLLER"):
                     controller_last_command = command
+                    ctl_last_sent = now
 
             await asyncio.sleep(1 / 30)
 
@@ -456,7 +511,14 @@ async def ws_ui(request):
         async for msg in ws:
 
             if msg.type == WSMsgType.TEXT:
-                log("UI ->", msg.data)
+                try:
+                    command = json.loads(msg.data).get("cmd")
+                except Exception:
+                    command = None
+
+                if command not in VALID_COMMANDS:
+                    log("UI INVALID MESSAGE:", msg.data)
+                    continue
 
                 if esp is None or esp.closed:
                     await ws.send_json({
@@ -464,12 +526,7 @@ async def ws_ui(request):
                     })
                     continue
 
-                try:
-                    await esp.send_str(msg.data)
-
-                except Exception as e:
-                    log("SEND ESP32 ERROR:", repr(e))
-
+                if not await send_motor_command(command, "UI"):
                     await ws.send_json({
                         "status": "Không gửi được lệnh tới ESP32"
                     })
@@ -491,7 +548,7 @@ async def ws_ui(request):
 # ==========================================
 
 async def esp_loop():
-    global esp, controller_last_command
+    global esp, controller_last_command, active_cmd
 
     timeout = aiohttp.ClientTimeout(
         total=None,
@@ -504,19 +561,23 @@ async def esp_loop():
 
         while True:
             connected = False
+            reason = "không rõ"
+            started = 0.0
+            last_rx = 0.0
 
             try:
                 log("CONNECTING TO ESP32:", ESP_URL)
 
                 async with session.ws_connect(
                     ESP_URL,
-                    heartbeat=15,
+                    heartbeat=ESP_HEARTBEAT,
                     receive_timeout=None,
-                    max_msg_size=1024
+                    max_msg_size=ESP_MAX_MSG_SIZE
                 ) as ws:
 
                     esp = ws
                     connected = True
+                    started = last_rx = time.monotonic()
 
                     log("ESP32 CONNECTED")
 
@@ -525,6 +586,7 @@ async def esp_loop():
                     })
 
                     async for msg in ws:
+                        last_rx = time.monotonic()
 
                         if msg.type == WSMsgType.TEXT:
                             log("ESP32 ->", msg.data)
@@ -537,14 +599,25 @@ async def esp_loop():
                                 log("INVALID ESP32 JSON:", repr(e))
 
                         elif msg.type == WSMsgType.ERROR:
-                            log("ESP32 WEBSOCKET ERROR:", ws.exception())
+                            reason = "ERROR: " + repr(ws.exception())
                             break
 
                         elif msg.type in (
                             WSMsgType.CLOSED,
                             WSMsgType.CLOSE
                         ):
+                            reason = "ESP32 gửi CLOSE"
                             break
+
+                    now = time.monotonic()
+                    log(
+                        "ESP32 CLOSED | code:", ws.close_code,
+                        "| exc:", repr(ws.exception()),
+                        "| uptime: %.1fs" % (now - started),
+                        "| im lặng: %.1fs" % (now - last_rx),
+                        "| heartbeat:", ESP_HEARTBEAT,
+                        "| reason:", reason
+                    )
 
             except Exception as e:
                 log("ESP32 CONNECTION ERROR:", repr(e))
@@ -552,6 +625,7 @@ async def esp_loop():
             finally:
                 esp = None
                 controller_last_command = None
+                active_cmd = "dung"
 
             if connected:
                 log("ESP32 DISCONNECTED")
@@ -588,7 +662,8 @@ async def background(app):
     tasks = [
         asyncio.create_task(esp_loop()),
         asyncio.create_task(status_loop()),
-        asyncio.create_task(controller_loop())
+        asyncio.create_task(controller_loop()),
+        asyncio.create_task(keepalive_loop())
     ]
 
     asyncio.get_running_loop().call_later(

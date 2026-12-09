@@ -30,20 +30,22 @@ SERVER_PORT = 80
 MAX_PAYLOAD = 1024
 
 # Neu qua CMD_TIMEOUT_MS khong nhan duoc lenh nao (ke ca keepalive) -> tu dung xe.
-# UI gui keepalive moi 300ms nen 1000ms la du an toan.
+# PC/UI phai gui lai lenh hien tai moi ~300ms khi dang giu huong.
 CMD_TIMEOUT_MS = 1000
 
-# L298N inputs (day thuc te: IN1=26, IN2=27, IN3=33, IN4=12)
-# Luu y: GPIO12 la chan strapping cua ESP32 - neu ESP khong khoi dong duoc
-# (boot loop) thi rut day IN4 ra khi nap/reset, hoac doi IN4 sang chan khac (vd 32).
+# L298N inputs (day thuc te: IN1=26, IN2=27, IN3=33, IN4=25)
 MOTOR_IN1 = 26
 MOTOR_IN2 = 27
 MOTOR_IN3 = 33
-MOTOR_IN4 = 12
+MOTOR_IN4 = 25
 
 # ENA/ENB: de None neu da cam jumper hoac noi thang len 5V.
 MOTOR_ENA = None
 MOTOR_ENB = None
+
+# Giam dong khoi dong / xung dien khi dong cat motor (nguyen nhan sut ap -> rot WiFi):
+DEBOUNCE_MS = 60        # lenh di phai on dinh toi thieu bay nhieu ms moi chay (loc nhay cang)
+REVERSE_GAP_MS = 100    # doi chieu truc tiep: dung motor truoc, nghi bay nhieu ms roi moi dao
 
 connected_clients = 0
 total_messages = 0
@@ -51,8 +53,12 @@ start_time = time.ticks_ms()
 server = None
 clients = set()
 
-current_cmd = "dung"
+current_cmd = "dung"     # lenh dang thuc su chay tren motor
+target_cmd = "dung"      # lenh PC muon; motor_loop se ap dung (co debounce/dead-time)
 last_cmd_ms = time.ticks_ms()
+
+# Khoa ghi: tranh nhieu coroutine cung write/drain mot socket (Stream.out_buf dung chung)
+write_lock = asyncio.Lock()
 
 motor_in1 = Pin(MOTOR_IN1, Pin.OUT)
 motor_in2 = Pin(MOTOR_IN2, Pin.OUT)
@@ -73,13 +79,13 @@ def set_motor_inputs(in1, in2, in3, in4):
 
 
 def stop_motors():
-    global current_cmd
+    global current_cmd, target_cmd
     set_motor_inputs(0, 0, 0, 0)
     current_cmd = "dung"
+    target_cmd = "dung"
 
 
 stop_motors()
-
 
 # ==========================================
 # LOGGING
@@ -180,9 +186,10 @@ async def send_frame(writer, payload, opcode=0x1):
         for shift in range(56, -1, -8):
             header.append((length >> shift) & 0xFF)
 
-    writer.write(header)
-    writer.write(payload)
-    await writer.drain()
+    async with write_lock:
+        writer.write(header)
+        writer.write(payload)
+        await writer.drain()
 
 
 async def send_json(writer, data):
@@ -193,7 +200,8 @@ async def broadcast(data):
     for w in list(clients):
         try:
             await send_json(w, data)
-        except Exception:
+        except Exception as e:
+            log("BROADCAST ERROR:", repr(e))
             clients.discard(w)
 
 
@@ -314,7 +322,7 @@ MOTOR_COMMANDS = {
 
 
 async def handle_command(writer, raw_message):
-    global total_messages, current_cmd, last_cmd_ms
+    global total_messages, target_cmd, last_cmd_ms
 
     try:
         data = json.loads(raw_message.decode())
@@ -335,12 +343,14 @@ async def handle_command(writer, raw_message):
         total_messages += 1
         last_cmd_ms = time.ticks_ms()   # keepalive: luon lam moi bo dem
 
-        if command == current_cmd:
-            return                       # khong doi -> khong set GPIO, khong tra loi
+        if command == target_cmd:
+            return                       # khong doi -> khong tra loi
 
-        set_motor_inputs(*MOTOR_COMMANDS[command])
-        current_cmd = command
-        log("MOTOR:", command, MOTOR_COMMANDS[command])
+        if command == "dung":
+            stop_motors()                # dung thi dung NGAY, khong debounce
+        else:
+            target_cmd = command         # motor_loop se ap dung (debounce + dead-time)
+        log("CMD:", command)
 
         await send_json(writer, {
             "type": "ack",
@@ -357,6 +367,43 @@ async def handle_command(writer, raw_message):
 
 
 # ==========================================
+# MOTOR LOOP: debounce + dead-time khi doi chieu
+# ==========================================
+
+async def motor_loop():
+    global current_cmd
+
+    last_target = target_cmd
+    wanted_since = time.ticks_ms()
+
+    while True:
+        await asyncio.sleep_ms(10)
+
+        if target_cmd != last_target:
+            last_target = target_cmd
+            wanted_since = time.ticks_ms()
+
+        if current_cmd == target_cmd:
+            continue
+
+        if target_cmd == "dung":
+            stop_motors()
+            continue
+
+        if current_cmd != "dung":
+            # Doi chieu truc tiep (vd len -> xuong): dung truoc, nghi, roi moi dao
+            set_motor_inputs(0, 0, 0, 0)
+            current_cmd = "dung"
+            await asyncio.sleep_ms(REVERSE_GAP_MS)
+            continue
+
+        if time.ticks_diff(time.ticks_ms(), wanted_since) >= DEBOUNCE_MS:
+            set_motor_inputs(*MOTOR_COMMANDS[target_cmd])
+            current_cmd = target_cmd
+            log("MOTOR:", current_cmd, MOTOR_COMMANDS[current_cmd])
+
+
+# ==========================================
 # FAILSAFE: mat lenh/keepalive -> dung xe
 # ==========================================
 
@@ -364,7 +411,7 @@ async def failsafe_loop():
     while True:
         await asyncio.sleep_ms(100)
 
-        if current_cmd != "dung" and \
+        if (current_cmd != "dung" or target_cmd != "dung") and \
                 time.ticks_diff(time.ticks_ms(), last_cmd_ms) > CMD_TIMEOUT_MS:
             stop_motors()
             log("FAILSAFE: timeout -> dung")
@@ -473,6 +520,7 @@ async def main():
 
     asyncio.create_task(heartbeat())
     asyncio.create_task(failsafe_loop())
+    asyncio.create_task(motor_loop())
 
     while True:
         await asyncio.sleep(1)
@@ -499,3 +547,5 @@ finally:
     asyncio.new_event_loop()
     print("PROGRAM EXIT")
     print("FREE RAM:", free_ram())
+
+
