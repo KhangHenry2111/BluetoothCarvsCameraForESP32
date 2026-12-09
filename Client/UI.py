@@ -14,6 +14,10 @@ from aiohttp import web, WSMsgType
 
 ESP_URL = "ws://192.168.4.1:80/ws"
 
+# Địa chỉ luồng camera (MJPEG), ví dụ ESP32-CAM: "http://192.168.4.2:81/stream"
+# Để chuỗi rỗng "" nếu chưa có camera
+CAMERA_URL = "http://192.168.4.2:81/stream"
+
 UI_HOST = "127.0.0.1"
 UI_PORT = 8000
 
@@ -54,53 +58,382 @@ HTML = """
     <title>ESP32 Car Controller</title>
 
     <style>
+        :root {
+            --bg: #0d1117;
+            --surface: #151a22;
+            --surface-2: #1b212b;
+            --line: #262d38;
+            --text: #d7dde6;
+            --muted: #7d8794;
+            --accent: #3b82f6;
+            --ok: #3fb950;
+            --bad: #f85149;
+            --warn: #d29922;
+            --mono: Consolas, "SF Mono", Menlo, "Courier New", monospace;
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
         body {
-            font-family: Arial, sans-serif;
-            max-width: 500px;
-            margin: 30px auto;
-            padding: 15px;
+            margin: 0;
+            padding: 16px 20px;
+            background: var(--bg);
+            color: var(--text);
+            font-family: "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif;
+            font-size: 14px;
         }
 
+        /* ===== TIÊU ĐỀ ===== */
         h2 {
+            margin: 0 0 16px;
             text-align: center;
+            font-size: 15px;
+            font-weight: 600;
+            letter-spacing: 0.18em;
+            color: var(--text);
         }
 
-        .status {
-            padding: 12px;
-            background: #eee;
+        /* ===== BỐ CỤC 3 CỘT ===== */
+        .layout {
+            display: grid;
+            grid-template-columns: 300px 1fr 360px;
+            gap: 16px;
+            height: calc(100vh - 80px);
+            min-height: 560px;
+        }
+
+        .col {
+            display: flex;
+            flex-direction: column;
+            min-width: 0;
+            min-height: 0;
+        }
+
+        .panel {
+            background: var(--surface);
+            border: 1px solid var(--line);
             border-radius: 6px;
-            margin-bottom: 20px;
+        }
+
+        .panel-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 9px 14px;
+            border-bottom: 1px solid var(--line);
+            font-size: 11px;
+            font-weight: 600;
+            letter-spacing: 0.1em;
+            text-transform: uppercase;
+            color: var(--muted);
+        }
+
+        .row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+            padding: 9px 14px;
+            border-bottom: 1px solid var(--line);
+        }
+
+        .row:last-child {
+            border-bottom: none;
+        }
+
+        .row > span:first-child {
+            color: var(--muted);
+        }
+
+        .row > span:last-child {
+            text-align: right;
+            word-break: break-word;
+            font-variant-numeric: tabular-nums;
+        }
+
+        .badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 13px;
+            color: var(--muted);
+        }
+
+        .badge::before {
+            content: "";
+            flex: none;
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: var(--warn);
+        }
+
+        .badge[data-state="ok"] {
+            color: var(--text);
+        }
+
+        .badge[data-state="ok"]::before {
+            background: var(--ok);
+        }
+
+        .badge[data-state="bad"] {
+            color: var(--text);
+        }
+
+        .badge[data-state="bad"]::before {
+            background: var(--bad);
+        }
+
+        /* ===== CỘT TRÁI: dashboard ===== */
+        .dashboard {
+            flex: 1;
+            min-height: 0;
+            overflow-y: auto;
+        }
+
+        .cmd {
+            margin: 14px;
+            padding: 14px 0;
+            text-align: center;
+            font-family: var(--mono);
+            font-size: 26px;
+            font-weight: 700;
+            letter-spacing: 0.12em;
+            text-transform: uppercase;
+            background: var(--bg);
+            border: 1px solid var(--line);
+            border-left: 3px solid var(--accent);
+            border-radius: 4px;
+        }
+
+        .cmd[data-state="stop"] {
+            border-left-color: var(--bad);
+        }
+
+        .section-title {
+            padding: 14px 14px 6px;
+            font-size: 11px;
+            font-weight: 600;
+            letter-spacing: 0.1em;
+            text-transform: uppercase;
+            color: var(--muted);
+            border-top: 1px solid var(--line);
+            margin-top: 6px;
+        }
+
+        .muted {
+            padding: 4px 14px 14px;
+            color: var(--muted);
+            font-size: 13px;
+        }
+
+        /* ===== CỘT GIỮA: camera + nút điều khiển ===== */
+        .center {
+            align-items: center;
+        }
+
+        .camera {
+            position: relative;
+            width: 100%;
+            max-width: 720px;
+            aspect-ratio: 4 / 3;
+            background: #000;
+            border: 1px solid var(--line);
+            border-radius: 6px;
+            overflow: hidden;
+        }
+
+        .camera img {
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+            display: block;
+        }
+
+        .camera .tag {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            z-index: 2;
+            padding: 3px 8px;
+            border-radius: 3px;
+            font-family: var(--mono);
+            font-size: 11px;
+            letter-spacing: 0.08em;
+            color: var(--muted);
+            background: rgba(13, 17, 23, 0.85);
+            border: 1px solid var(--line);
+        }
+
+        .camera .tag[data-state="live"] {
+            color: var(--ok);
+        }
+
+        .camera .overlay {
+            position: absolute;
+            inset: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 10px;
+            text-align: center;
+            color: var(--muted);
+            background: #05070a;
         }
 
         .controls {
             display: grid;
             grid-template-columns: repeat(3, 1fr);
-            gap: 10px;
+            gap: 8px;
+            width: 100%;
+            max-width: 400px;
+            margin-top: 18px;
         }
 
-        button {
-            padding: 20px 5px;
-            font-size: 16px;
+        .controls button {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+            padding: 14px 4px;
+            font-family: inherit;
+            font-size: 12px;
+            font-weight: 600;
+            letter-spacing: 0.1em;
+            color: var(--text);
+            background: var(--surface-2);
+            border: 1px solid var(--line);
+            border-radius: 6px;
             cursor: pointer;
             touch-action: none;
             user-select: none;
             -webkit-user-select: none;
+            transition: background 0.12s, border-color 0.12s;
         }
 
-        .stop {
-            background: #e74c3c;
-            color: white;
-            border: none;
+        .controls button svg {
+            width: 18px;
+            height: 18px;
+            fill: currentColor;
         }
 
-        #log {
-            background: #111;
-            color: #0f0;
-            padding: 12px;
-            height: 180px;
+        .controls button:hover {
+            border-color: #3a4454;
+            background: #212836;
+        }
+
+        .controls button:active,
+        .controls button.active {
+            background: var(--accent);
+            border-color: var(--accent);
+            color: #fff;
+        }
+
+        .controls button.stop {
+            background: #3a1c1f;
+            border-color: #5a2a2e;
+            color: #ff9b95;
+        }
+
+        .controls button.stop:hover {
+            background: #4a2226;
+        }
+
+        .controls button.stop:active,
+        .controls button.stop.active {
+            background: var(--bad);
+            border-color: var(--bad);
+            color: #fff;
+        }
+
+        /* ===== CỘT PHẢI: biểu đồ ===== */
+        .chart-panel {
+            flex: 1;
+            min-height: 0;
+            display: flex;
+            flex-direction: column;
+        }
+
+        .charts {
+            flex: 1;
+            min-height: 0;
             overflow-y: auto;
-            white-space: pre-wrap;
-            margin-top: 20px;
+            padding: 12px;
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .chart-card {
+            flex: none;
+            background: var(--bg);
+            border: 1px solid var(--line);
+            border-radius: 4px;
+        }
+
+        .chart-head {
+            display: flex;
+            justify-content: space-between;
+            align-items: baseline;
+            gap: 8px;
+            padding: 8px 10px 0;
+            font-size: 12px;
+            color: var(--muted);
+        }
+
+        .chart-head .val {
+            font-family: var(--mono);
+            color: var(--text);
+        }
+
+        .chart-canvas {
+            display: block;
+            width: 100%;
+            height: 130px;
+        }
+
+        .chart-canvas.tall {
+            height: 170px;
+        }
+
+        .legend {
+            display: flex;
+            gap: 10px;
+            font-family: var(--mono);
+        }
+
+        .legend b {
+            font-weight: 400;
+        }
+
+        ::-webkit-scrollbar {
+            width: 8px;
+        }
+
+        ::-webkit-scrollbar-track {
+            background: transparent;
+        }
+
+        ::-webkit-scrollbar-thumb {
+            background: #2a323e;
+            border-radius: 4px;
+        }
+
+        /* ===== MÀN HÌNH NHỎ: xếp dọc ===== */
+        @media (max-width: 1000px) {
+            .layout {
+                grid-template-columns: 1fr;
+                height: auto;
+            }
+
+            .dashboard,
+            .chart-panel,
+            .charts {
+                flex: none;
+            }
         }
     </style>
 </head>
@@ -109,44 +442,488 @@ HTML = """
 
     <h2>ESP32 CAR</h2>
 
-    <div class="status">
-        <div>Giao diện: <span id="uiStatus">Đang kết nối...</span></div>
-        <div>ESP32: <span id="espStatus">Chưa kết nối</span></div>
-        <div>Controller: <span id="controllerStatus">Chưa kết nối</span></div>
+    <div class="layout">
+
+        <!-- ===== TRÁI: dashboard ===== -->
+        <div class="col left">
+            <div class="panel dashboard">
+                <div class="panel-head">Dashboard</div>
+
+                <div class="cmd" id="dashCmd" data-state="stop">dung</div>
+
+                <div class="row"><span>Nguồn lệnh</span><span id="dashSource">-</span></div>
+                <div class="row"><span>Số lệnh đã gửi</span><span id="dashCount">0</span></div>
+                <div class="row"><span>Lệnh gần nhất</span><span id="dashTime">-</span></div>
+                <div class="row"><span>Giao diện</span><span class="badge" id="uiStatus" data-state="idle">Đang kết nối...</span></div>
+                <div class="row"><span>ESP32</span><span class="badge" id="dashEsp" data-state="idle">Chưa kết nối</span></div>
+                <div class="row"><span>Controller</span><span class="badge" id="dashController" data-state="idle">Chưa kết nối</span></div>
+
+                <div class="section-title">Dữ liệu từ ESP32</div>
+                <div id="telemetry" class="muted">Chưa nhận dữ liệu</div>
+            </div>
+        </div>
+
+        <!-- ===== GIỮA ===== -->
+        <div class="col center">
+            <div class="camera">
+                <div class="tag" id="camTag" data-state="off">OFFLINE</div>
+                <img id="cam" alt="camera">
+                <div class="overlay" id="camOverlay">Chưa có hình camera</div>
+            </div>
+
+            <div class="controls">
+                <div></div>
+                <button type="button" data-command="len" data-key="len">
+                    <svg viewBox="0 0 24 24"><path d="M12 6l8 12H4z"/></svg>LÊN
+                </button>
+                <div></div>
+
+                <button type="button" data-command="trai" data-key="trai">
+                    <svg viewBox="0 0 24 24"><path d="M6 12l12-8v16z"/></svg>TRÁI
+                </button>
+                <button type="button" class="stop" data-key="dung" onclick="sendCommand('dung')">
+                    <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></svg>DỪNG
+                </button>
+                <button type="button" data-command="phai" data-key="phai">
+                    <svg viewBox="0 0 24 24"><path d="M18 12L6 20V4z"/></svg>PHẢI
+                </button>
+
+                <div></div>
+                <button type="button" data-command="xuong" data-key="xuong">
+                    <svg viewBox="0 0 24 24"><path d="M12 18L4 6h16z"/></svg>XUỐNG
+                </button>
+                <div></div>
+            </div>
+        </div>
+
+        <!-- ===== PHẢI: biểu đồ ===== -->
+        <div class="col right">
+            <div class="panel chart-panel">
+                <div class="panel-head">
+                    <span>Biểu đồ</span>
+                    <span id="chartWindow">60 giây gần nhất</span>
+                </div>
+
+                <div class="charts" id="charts">
+                </div>
+            </div>
+        </div>
+
     </div>
-
-    <div class="controls">
-        <div></div>
-        <button type="button" data-command="len">LÊN</button>
-        <div></div>
-
-        <button type="button" data-command="trai">TRÁI</button>
-        <button type="button" class="stop" onclick="sendCommand('dung')">DỪNG</button>
-        <button type="button" data-command="phai">PHẢI</button>
-
-        <div></div>
-        <button type="button" data-command="xuong">XUỐNG</button>
-        <div></div>
-    </div>
-
-    <pre id="log"></pre>
 
 <script>
-    const logElement = document.getElementById("log");
+    const CAMERA_URL = "__CAMERA_URL__";
+
     const uiStatus = document.getElementById("uiStatus");
-    const espStatus = document.getElementById("espStatus");
-    const controllerStatus = document.getElementById("controllerStatus");
+
+    const dashCmd = document.getElementById("dashCmd");
+    const dashSource = document.getElementById("dashSource");
+    const dashCount = document.getElementById("dashCount");
+    const dashTime = document.getElementById("dashTime");
+    const dashEsp = document.getElementById("dashEsp");
+    const dashController = document.getElementById("dashController");
+    const telemetryElement = document.getElementById("telemetry");
+
+    const cam = document.getElementById("cam");
+    const camOverlay = document.getElementById("camOverlay");
+    const camTag = document.getElementById("camTag");
 
     let ws = null;
     let activePointerId = null;
+    let commandCount = 0;
+    const telemetry = {};
 
+    const RESERVED_KEYS = ["status", "controller", "active_cmd", "source"];
+
+    function setBadge(element, text) {
+        element.textContent = text;
+
+        let state = "idle";
+
+        if (text.startsWith("Đã kết nối")) {
+            state = "ok";
+        } else if (
+            text.startsWith("Mất") ||
+            text.startsWith("Lỗi") ||
+            text.startsWith("Thiếu") ||
+            text.startsWith("Đã ngắt")
+        ) {
+            state = "bad";
+        }
+
+        element.dataset.state = state;
+    }
+
+    // Không còn khung log trên giao diện, xem log ở Console (F12) hoặc terminal chạy Python
     function addLog(message) {
-        const time = new Date().toLocaleTimeString();
+        console.log("[" + new Date().toLocaleTimeString("vi-VN", { hour12: false }) + "] " + message);
+    }
 
-        logElement.textContent +=
-            "[" + time + "] " + message + "\\n";
+    function highlightKey(command) {
+        document.querySelectorAll(".controls button[data-key]").forEach((button) => {
+            button.classList.toggle("active", button.dataset.key === command);
+        });
+    }
 
-        logElement.scrollTop = logElement.scrollHeight;
+    // ==========================================
+    // BIỂU ĐỒ (vẽ bằng canvas, không cần thư viện/Internet)
+    // ==========================================
+    const WINDOW_MS = 60 * 1000;
+    const PALETTE = ["#3b82f6", "#3fb950", "#d29922", "#a371f7", "#2dd4bf", "#f778ba"];
+    const PAD = { l: 48, r: 12, t: 10, b: 20 };
+
+    const chartsElement = document.getElementById("charts");
+
+    function prepareCanvas(canvas) {
+        const dpr = window.devicePixelRatio || 1;
+        const w = canvas.clientWidth;
+        const h = canvas.clientHeight;
+
+        if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+            canvas.width = Math.round(w * dpr);
+            canvas.height = Math.round(h * dpr);
+        }
+
+        const ctx = canvas.getContext("2d");
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, w, h);
+        ctx.font = "10px Consolas, monospace";
+
+        return { ctx: ctx, w: w, h: h };
+    }
+
+    function drawTimeAxis(ctx, w, h, now) {
+        const plotW = w - PAD.l - PAD.r;
+        const marks = [
+            { f: 0, label: "-60s" },
+            { f: 0.5, label: "-30s" },
+            { f: 1, label: "0s" }
+        ];
+
+        ctx.strokeStyle = "#1c232d";
+        ctx.fillStyle = "#7d8794";
+        ctx.lineWidth = 1;
+        ctx.textBaseline = "alphabetic";
+
+        marks.forEach((m) => {
+            const x = Math.round(PAD.l + plotW * m.f) + 0.5;
+
+            ctx.beginPath();
+            ctx.moveTo(x, PAD.t);
+            ctx.lineTo(x, h - PAD.b);
+            ctx.stroke();
+
+            ctx.textAlign = m.f === 0 ? "left" : (m.f === 1 ? "right" : "center");
+            ctx.fillText(m.label, x, h - 6);
+        });
+    }
+
+    function timeToX(t, now, w) {
+        return PAD.l + (t - (now - WINDOW_MS)) / WINDOW_MS * (w - PAD.l - PAD.r);
+    }
+
+    function formatNumber(v) {
+        if (Number.isInteger(v)) return String(v);
+        return Math.abs(v) >= 100 ? v.toFixed(1) : v.toFixed(2);
+    }
+
+    // ===== ĐỊNH NGHĨA BIỂU ĐỒ CỐ ĐỊNH =====
+    const CHART_DEFS = [
+        { id: "rssi", title: "Cường độ WiFi", unit: "dBm", min: -100, max: -30,
+          series: [{ key: "rssi", label: "RSSI" }] },
+        { id: "dist", title: "Khoảng cách", unit: "cm", min: 0, max: 50,
+          series: [{ key: "front", label: "Trước" }, { key: "back", label: "Sau" }] },
+        { id: "accel", title: "MPU6050 - Gia tốc", unit: "g",
+          series: [{ key: "ax", label: "X" }, { key: "ay", label: "Y" }, { key: "az", label: "Z" }] },
+        { id: "gyro", title: "MPU6050 - Con quay", unit: "°/s",
+          series: [{ key: "gx", label: "X" }, { key: "gy", label: "Y" }, { key: "gz", label: "Z" }] },
+        { id: "angle", title: "MPU6050 - Góc nghiêng", unit: "°",
+          series: [{ key: "pitch", label: "Pitch" }, { key: "roll", label: "Roll" }] },
+        { id: "temp", title: "MPU6050 - Nhiệt độ", unit: "°C",
+          series: [{ key: "temp", label: "Temp" }] }
+    ];
+
+    const keyIndex = {};   // key -> { chart, series }
+    const seriesCharts = {};
+
+    function buildChart(def) {
+        const card = document.createElement("div");
+        card.className = "chart-card";
+
+        const head = document.createElement("div");
+        head.className = "chart-head";
+
+        const title = document.createElement("span");
+        title.textContent = def.unit ? def.title + " (" + def.unit + ")" : def.title;
+
+        const legend = document.createElement("span");
+        legend.className = "legend";
+
+        const canvas = document.createElement("canvas");
+        canvas.className = "chart-canvas";
+
+        head.appendChild(title);
+        head.appendChild(legend);
+        card.appendChild(head);
+        card.appendChild(canvas);
+        chartsElement.appendChild(card);
+
+        const chart = { def: def, canvas: canvas, series: [] };
+
+        def.series.forEach((s, i) => {
+            const color = PALETTE[i % PALETTE.length];
+            const label = document.createElement("b");
+            label.style.color = color;
+            label.textContent = s.label + " -";
+            legend.appendChild(label);
+
+            const item = { key: s.key, label: s.label, color: color, points: [], labelEl: label };
+            chart.series.push(item);
+            keyIndex[s.key] = { chart: chart, series: item };
+        });
+
+        return chart;
+    }
+
+    CHART_DEFS.forEach((def) => { seriesCharts[def.id] = buildChart(def); });
+
+    // Trường lạ (không có trong CHART_DEFS) vẫn tự tạo biểu đồ
+    function ensureAutoChart(key) {
+        if (keyIndex[key]) return keyIndex[key];
+
+        const chart = buildChart({
+            id: key,
+            title: key,
+            unit: "",
+            series: [{ key: key, label: key }]
+        });
+
+        seriesCharts[key] = chart;
+        return keyIndex[key];
+    }
+
+    function drawSeriesChart(chart) {
+        const view = prepareCanvas(chart.canvas);
+        const ctx = view.ctx;
+        const w = view.w;
+        const h = view.h;
+        const now = Date.now();
+        const t0 = now - WINDOW_MS;
+        const plotH = h - PAD.t - PAD.b;
+        const def = chart.def;
+
+        let dMin = Infinity;
+        let dMax = -Infinity;
+
+        chart.series.forEach((s) => {
+            while (s.points.length > 1 && s.points[1].t < t0) s.points.shift();
+
+            s.points.forEach((p) => {
+                if (p.v < dMin) dMin = p.v;
+                if (p.v > dMax) dMax = p.v;
+            });
+        });
+
+        drawTimeAxis(ctx, w, h, now);
+
+        if (!isFinite(dMin)) return;
+
+        let lo = dMin;
+        let hi = dMax;
+
+        if (lo === hi) {
+            lo -= 1;
+            hi += 1;
+        } else {
+            const pad = (hi - lo) * 0.1;
+            lo -= pad;
+            hi += pad;
+        }
+
+        // Trục cố định (nếu có) nhưng vẫn mở rộng khi dữ liệu vượt ra ngoài
+        if (def.min !== undefined) lo = Math.min(def.min, dMin);
+        if (def.max !== undefined) hi = Math.max(def.max, dMax);
+
+        const valueToY = (v) => PAD.t + plotH * (1 - (v - lo) / (hi - lo));
+
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+
+        [hi, (hi + lo) / 2, lo].forEach((v) => {
+            const y = Math.round(valueToY(v)) + 0.5;
+
+            ctx.strokeStyle = "#1c232d";
+            ctx.beginPath();
+            ctx.moveTo(PAD.l, y);
+            ctx.lineTo(w - PAD.r, y);
+            ctx.stroke();
+
+            ctx.fillStyle = "#7d8794";
+            ctx.fillText(formatNumber(Number(v.toFixed(2))), PAD.l - 8, y);
+        });
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(PAD.l, PAD.t, w - PAD.l - PAD.r, plotH);
+        ctx.clip();
+
+        chart.series.forEach((s) => {
+            if (s.points.length === 0) return;
+
+            ctx.strokeStyle = s.color;
+            ctx.lineWidth = 1.8;
+            ctx.lineJoin = "round";
+            ctx.beginPath();
+
+            s.points.forEach((p, i) => {
+                const x = timeToX(p.t, now, w);
+                const y = valueToY(p.v);
+
+                if (i === 0) ctx.moveTo(x, y);
+                else ctx.lineTo(x, y);
+            });
+
+            ctx.stroke();
+
+            // chỉ tô vùng dưới đường khi biểu đồ có 1 đường
+            if (chart.series.length === 1) {
+                const last = s.points[s.points.length - 1];
+                ctx.lineTo(timeToX(last.t, now, w), PAD.t + plotH);
+                ctx.lineTo(timeToX(s.points[0].t, now, w), PAD.t + plotH);
+                ctx.closePath();
+                ctx.globalAlpha = 0.1;
+                ctx.fillStyle = s.color;
+                ctx.fill();
+                ctx.globalAlpha = 1;
+            }
+        });
+
+        ctx.restore();
+    }
+
+    function flattenObject(source, prefix, out) {
+        Object.keys(source).forEach((key) => {
+            const value = source[key];
+            const name = prefix ? prefix + "." + key : key;
+
+            if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+                flattenObject(value, name, out);
+            } else {
+                out[name] = value;
+            }
+        });
+    }
+
+    function pushTelemetrySamples(data) {
+        const fields = {};
+        const flat = {};
+
+        Object.keys(data).forEach((key) => {
+            if (!RESERVED_KEYS.includes(key)) fields[key] = data[key];
+        });
+
+        flattenObject(fields, "", flat);
+
+        const now = Date.now();
+
+        Object.keys(flat).forEach((fullKey) => {
+            const raw = flat[fullKey];
+            const number = typeof raw === "number"
+                ? raw
+                : (typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN);
+
+            if (!isFinite(number)) return;
+
+            // "mpu.ax" cũng khớp với "ax"
+            const key = fullKey.split(".").pop();
+            const entry = ensureAutoChart(key);
+
+            // Cảm biến khoảng cách trả -1 / 0 khi không đo được thì bỏ qua
+            if ((key === "front" || key === "back") && number <= 0) {
+                entry.series.labelEl.textContent = entry.series.label + " --";
+                return;
+            }
+
+            entry.series.points.push({ t: now, v: number });
+            entry.series.labelEl.textContent = entry.series.label + " " + formatNumber(number);
+        });
+    }
+
+    function redrawCharts() {
+        Object.keys(seriesCharts).forEach((id) => drawSeriesChart(seriesCharts[id]));
+    }
+
+    setInterval(redrawCharts, 500);
+    window.addEventListener("resize", redrawCharts);
+
+    // ===== CAMERA =====
+    function setCameraTag(live) {
+        camTag.dataset.state = live ? "live" : "off";
+        camTag.textContent = live ? "LIVE" : "OFFLINE";
+    }
+
+    function startCamera() {
+        if (!CAMERA_URL) {
+            camOverlay.textContent = "Chưa cấu hình CAMERA_URL";
+            return;
+        }
+
+        camOverlay.style.display = "flex";
+        camOverlay.textContent = "Đang kết nối camera...";
+        cam.src = CAMERA_URL + (CAMERA_URL.includes("?") ? "&" : "?") + "t=" + Date.now();
+    }
+
+    cam.onload = () => {
+        camOverlay.style.display = "none";
+        setCameraTag(true);
+    };
+
+    cam.onerror = () => {
+        camOverlay.style.display = "flex";
+        camOverlay.textContent = "Không có hình camera - đang thử lại...";
+        setCameraTag(false);
+        setTimeout(startCamera, 3000);
+    };
+
+    // ===== DASHBOARD =====
+    function updateCommandDashboard(command, source) {
+        commandCount += 1;
+        dashCmd.textContent = command;
+        dashCmd.dataset.state = command === "dung" ? "stop" : "run";
+        dashSource.textContent = source || "-";
+        dashCount.textContent = commandCount;
+        dashTime.textContent = new Date().toLocaleTimeString("vi-VN", { hour12: false });
+        highlightKey(command);
+    }
+
+    function renderTelemetry() {
+        const keys = Object.keys(telemetry);
+
+        if (keys.length === 0) {
+            telemetryElement.className = "muted";
+            telemetryElement.textContent = "Chưa nhận dữ liệu";
+            return;
+        }
+
+        telemetryElement.className = "";
+        telemetryElement.innerHTML = "";
+
+        keys.forEach((key) => {
+            const row = document.createElement("div");
+            row.className = "row";
+
+            const name = document.createElement("span");
+            name.textContent = key;
+
+            const value = document.createElement("span");
+            const raw = telemetry[key];
+            value.textContent =
+                typeof raw === "object" ? JSON.stringify(raw) : String(raw);
+
+            row.appendChild(name);
+            row.appendChild(value);
+            telemetryElement.appendChild(row);
+        });
     }
 
     function connectUI() {
@@ -155,7 +932,7 @@ HTML = """
         );
 
         ws.onopen = () => {
-            uiStatus.textContent = "Đã kết nối";
+            setBadge(uiStatus, "Đã kết nối");
             addLog("Đã kết nối giao diện");
             sendCommand("dung");
         };
@@ -168,18 +945,32 @@ HTML = """
                     addLog(data.status);
 
                     if (data.status.includes("ESP32 da ket noi")) {
-                        espStatus.textContent = "Đã kết nối";
+                        setBadge(dashEsp, "Đã kết nối");
                     }
 
                     if (data.status.includes("ESP32 mat ket noi")) {
-                        espStatus.textContent = "Mất kết nối";
+                        setBadge(dashEsp, "Mất kết nối");
                     }
                 }
 
                 if (data.controller) {
-                    controllerStatus.textContent = data.controller;
+                    setBadge(dashController, data.controller);
                     addLog("Controller: " + data.controller);
                 }
+
+                // Lệnh thực tế server đã gửi tới ESP32 (từ giao diện hoặc tay cầm)
+                if (data.active_cmd) {
+                    updateCommandDashboard(data.active_cmd, data.source);
+                }
+
+                // Mọi trường khác ESP32 gửi lên (tốc độ, pin, khoảng cách...) đưa vào dashboard + biểu đồ
+                Object.keys(data).forEach((key) => {
+                    if (!RESERVED_KEYS.includes(key)) {
+                        telemetry[key] = data[key];
+                    }
+                });
+                renderTelemetry();
+                pushTelemetrySamples(data);
 
             } catch (error) {
                 addLog("Lỗi dữ liệu: " + event.data);
@@ -187,7 +978,7 @@ HTML = """
         };
 
         ws.onclose = () => {
-            uiStatus.textContent = "Mất kết nối";
+            setBadge(uiStatus, "Mất kết nối");
             addLog("Mất kết nối giao diện");
             activePointerId = null;
 
@@ -205,11 +996,7 @@ HTML = """
             return;
         }
 
-        const data = {
-            cmd: command
-        };
-
-        ws.send(JSON.stringify(data));
+        ws.send(JSON.stringify({ cmd: command }));
 
         addLog("Gửi lệnh: " + command);
     }
@@ -265,6 +1052,9 @@ HTML = """
         }
     });
 
+    highlightKey("dung");
+    redrawCharts();
+    startCamera();
     connectUI();
 </script>
 
@@ -339,6 +1129,12 @@ async def send_motor_command(command, source="PC", quiet=False):
 
     if not quiet:
         log(source, "-> ESP32:", command)
+
+        # Báo cho dashboard biết lệnh thực tế vừa gửi (kể cả từ tay cầm)
+        await broadcast({
+            "active_cmd": command,
+            "source": source
+        })
 
     return True
 
@@ -470,7 +1266,7 @@ async def controller_loop():
 
 async def index(request):
     return web.Response(
-        text=HTML,
+        text=HTML.replace("__CAMERA_URL__", CAMERA_URL),
         content_type="text/html"
     )
 
