@@ -59,16 +59,21 @@ HTML = """
 
     <style>
         :root {
-            --bg: #0d1117;
-            --surface: #151a22;
-            --surface-2: #1b212b;
-            --line: #262d38;
-            --text: #d7dde6;
-            --muted: #7d8794;
-            --accent: #3b82f6;
-            --ok: #3fb950;
-            --bad: #f85149;
-            --warn: #d29922;
+            --bg: #0a0a0c;
+            --surface: #15171c;
+            --surface-2: #1c1f26;
+            --line: rgba(245, 183, 43, 0.22);
+            --line-strong: rgba(245, 183, 43, 0.6);
+            --text: #f3e9d2;
+            --muted: #a8987a;
+            --accent: #ffc83d;
+            --accent-dark: #d9961a;
+            --ok: #8fe06a;
+            --bad: #ff5a4d;
+            --warn: #ffc83d;
+            --glow: 0 0 14px rgba(245, 183, 43, 0.35);
+            --shadow: 0 10px 28px rgba(0, 0, 0, 0.6), 0 0 16px rgba(245, 183, 43, 0.12), inset 0 1px 0 rgba(255, 220, 140, 0.07);
+            --head: Oswald, "Bebas Neue", "Arial Narrow", "Roboto Condensed", Impact, sans-serif;
             --mono: Consolas, "SF Mono", Menlo, "Courier New", monospace;
         }
 
@@ -79,7 +84,15 @@ HTML = """
         body {
             margin: 0;
             padding: 16px 20px;
-            background: var(--bg);
+            min-height: 100vh;
+            background:
+                /* tia sáng vàng chiếu chéo từ góc trên */
+                linear-gradient(112deg, transparent 12%, rgba(255, 190, 70, 0.10) 22%, transparent 34%),
+                linear-gradient(118deg, transparent 30%, rgba(255, 190, 70, 0.07) 38%, transparent 48%),
+                radial-gradient(900px 560px at 18% -8%, rgba(255, 180, 50, 0.30), transparent 62%),
+                radial-gradient(800px 500px at 100% 100%, rgba(217, 150, 26, 0.14), transparent 60%),
+                linear-gradient(180deg, #17181d 0%, #0e0f12 55%, #060607 100%);
+            background-attachment: fixed;
             color: var(--text);
             font-family: "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif;
             font-size: 14px;
@@ -87,20 +100,29 @@ HTML = """
 
         /* ===== TIÊU ĐỀ ===== */
         h2 {
-            margin: 0 0 16px;
+            width: fit-content;
+            margin: 0 auto 16px;
+            padding: 6px 30px;
             text-align: center;
-            font-size: 15px;
-            font-weight: 600;
-            letter-spacing: 0.18em;
-            color: var(--text);
+            font-family: var(--head);
+            font-size: 18px;
+            font-weight: 700;
+            letter-spacing: 0.2em;
+            text-transform: uppercase;
+            color: var(--accent);
+            text-shadow: 0 0 12px rgba(255, 200, 61, 0.65);
+            background: rgba(10, 10, 12, 0.7);
+            border: 1.5px solid var(--line-strong);
+            border-radius: 8px;
+            box-shadow: var(--glow), inset 0 0 14px rgba(245, 183, 43, 0.1);
         }
 
         /* ===== BỐ CỤC 3 CỘT ===== */
         .layout {
             display: grid;
             grid-template-columns: 300px 1fr 360px;
-            gap: 16px;
-            height: calc(100vh - 80px);
+            gap: 18px;
+            height: calc(100vh - 92px);
             min-height: 560px;
         }
 
@@ -112,22 +134,40 @@ HTML = """
         }
 
         .panel {
-            background: var(--surface);
-            border: 1px solid var(--line);
-            border-radius: 6px;
+            background: linear-gradient(165deg, rgba(30, 32, 40, 0.95), rgba(14, 15, 19, 0.97));
+            border: 1.5px solid var(--line-strong);
+            border-radius: 12px;
+            box-shadow: var(--shadow);
+            overflow: hidden;
         }
 
         .panel-head {
             display: flex;
             align-items: center;
             justify-content: space-between;
-            padding: 9px 14px;
+            padding: 11px 16px;
             border-bottom: 1px solid var(--line);
-            font-size: 11px;
+            font-family: var(--head);
+            font-size: 14px;
             font-weight: 600;
-            letter-spacing: 0.1em;
+            letter-spacing: 0.14em;
             text-transform: uppercase;
+            color: var(--accent);
+            text-shadow: 0 0 10px rgba(255, 200, 61, 0.45);
+        }
+
+        .panel-head > span:first-child {
+            flex: 1;
+        }
+
+        .panel-head > span:last-child:not(:first-child) {
+            font-family: "Segoe UI", system-ui, sans-serif;
+            font-size: 11px;
+            font-weight: 400;
+            letter-spacing: 0.04em;
+            text-transform: none;
             color: var(--muted);
+            text-shadow: none;
         }
 
         .row {
@@ -135,7 +175,7 @@ HTML = """
             justify-content: space-between;
             align-items: center;
             gap: 12px;
-            padding: 9px 14px;
+            padding: 10px 16px;
             border-bottom: 1px solid var(--line);
         }
 
@@ -164,10 +204,11 @@ HTML = """
         .badge::before {
             content: "";
             flex: none;
-            width: 7px;
-            height: 7px;
+            width: 8px;
+            height: 8px;
             border-radius: 50%;
             background: var(--warn);
+            box-shadow: 0 0 8px var(--warn);
         }
 
         .badge[data-state="ok"] {
@@ -176,6 +217,7 @@ HTML = """
 
         .badge[data-state="ok"]::before {
             background: var(--ok);
+            box-shadow: 0 0 8px var(--ok);
         }
 
         .badge[data-state="bad"] {
@@ -184,6 +226,7 @@ HTML = """
 
         .badge[data-state="bad"]::before {
             background: var(--bad);
+            box-shadow: 0 0 8px var(--bad);
         }
 
         /* ===== CỘT TRÁI: dashboard ===== */
@@ -197,34 +240,40 @@ HTML = """
             margin: 14px;
             padding: 14px 0;
             text-align: center;
-            font-family: var(--mono);
-            font-size: 26px;
+            font-family: var(--head);
+            font-size: 32px;
             font-weight: 700;
-            letter-spacing: 0.12em;
+            letter-spacing: 0.16em;
             text-transform: uppercase;
-            background: var(--bg);
-            border: 1px solid var(--line);
-            border-left: 3px solid var(--accent);
-            border-radius: 4px;
+            color: var(--accent);
+            text-shadow: 0 0 16px rgba(255, 200, 61, 0.7);
+            background: linear-gradient(160deg, #0c0c0f, #17140c);
+            border: 1.5px solid var(--line-strong);
+            border-radius: 10px;
+            box-shadow: var(--glow), inset 0 0 22px rgba(245, 183, 43, 0.1);
         }
 
         .cmd[data-state="stop"] {
-            border-left-color: var(--bad);
+            color: var(--bad);
+            text-shadow: 0 0 16px rgba(255, 90, 77, 0.6);
+            border-color: rgba(255, 90, 77, 0.55);
+            box-shadow: 0 0 14px rgba(255, 90, 77, 0.25), inset 0 0 22px rgba(255, 90, 77, 0.08);
         }
 
         .section-title {
-            padding: 14px 14px 6px;
-            font-size: 11px;
+            padding: 14px 16px 6px;
+            font-family: var(--head);
+            font-size: 13px;
             font-weight: 600;
-            letter-spacing: 0.1em;
+            letter-spacing: 0.14em;
             text-transform: uppercase;
-            color: var(--muted);
+            color: var(--accent);
             border-top: 1px solid var(--line);
             margin-top: 6px;
         }
 
         .muted {
-            padding: 4px 14px 14px;
+            padding: 4px 16px 14px;
             color: var(--muted);
             font-size: 13px;
         }
@@ -240,8 +289,9 @@ HTML = """
             max-width: 720px;
             aspect-ratio: 4 / 3;
             background: #000;
-            border: 1px solid var(--line);
-            border-radius: 6px;
+            border: 1.5px solid var(--line-strong);
+            border-radius: 12px;
+            box-shadow: var(--shadow);
             overflow: hidden;
         }
 
@@ -254,21 +304,25 @@ HTML = """
 
         .camera .tag {
             position: absolute;
-            top: 10px;
-            left: 10px;
+            top: 12px;
+            left: 12px;
             z-index: 2;
-            padding: 3px 8px;
-            border-radius: 3px;
-            font-family: var(--mono);
-            font-size: 11px;
-            letter-spacing: 0.08em;
+            padding: 3px 12px;
+            border-radius: 6px;
+            font-family: var(--head);
+            font-size: 12px;
+            font-weight: 600;
+            letter-spacing: 0.14em;
             color: var(--muted);
-            background: rgba(13, 17, 23, 0.85);
+            background: rgba(8, 8, 10, 0.85);
             border: 1px solid var(--line);
         }
 
         .camera .tag[data-state="live"] {
-            color: var(--ok);
+            color: var(--accent);
+            border-color: var(--line-strong);
+            text-shadow: 0 0 8px rgba(255, 200, 61, 0.6);
+            box-shadow: var(--glow);
         }
 
         .camera .overlay {
@@ -280,16 +334,18 @@ HTML = """
             padding: 10px;
             text-align: center;
             color: var(--muted);
-            background: #05070a;
+            background:
+                radial-gradient(circle at 50% 35%, rgba(255, 180, 50, 0.16), transparent 62%),
+                #060607;
         }
 
         .controls {
             display: grid;
             grid-template-columns: repeat(3, 1fr);
-            gap: 8px;
+            gap: 12px;
             width: 100%;
             max-width: 400px;
-            margin-top: 18px;
+            margin-top: 20px;
         }
 
         .controls button {
@@ -299,54 +355,69 @@ HTML = """
             justify-content: center;
             gap: 6px;
             padding: 14px 4px;
-            font-family: inherit;
-            font-size: 12px;
+            font-family: var(--head);
+            font-size: 14px;
             font-weight: 600;
-            letter-spacing: 0.1em;
-            color: var(--text);
-            background: var(--surface-2);
-            border: 1px solid var(--line);
-            border-radius: 6px;
+            letter-spacing: 0.14em;
+            color: var(--accent);
+            background: linear-gradient(165deg, #1d1f27, #0f1013);
+            border: 1.5px solid var(--line-strong);
+            border-radius: 10px;
+            box-shadow: 0 8px 18px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 220, 140, 0.08);
             cursor: pointer;
             touch-action: none;
             user-select: none;
             -webkit-user-select: none;
-            transition: background 0.12s, border-color 0.12s;
+            transition: background 0.15s, border-color 0.15s, box-shadow 0.15s, color 0.15s, transform 0.1s;
         }
 
         .controls button svg {
             width: 18px;
             height: 18px;
             fill: currentColor;
+            filter: drop-shadow(0 0 5px rgba(255, 200, 61, 0.6));
         }
 
         .controls button:hover {
-            border-color: #3a4454;
-            background: #212836;
+            border-color: var(--accent);
+            box-shadow: 0 8px 18px rgba(0, 0, 0, 0.6), 0 0 18px rgba(245, 183, 43, 0.4);
         }
 
         .controls button:active,
         .controls button.active {
-            background: var(--accent);
-            border-color: var(--accent);
-            color: #fff;
+            background: linear-gradient(165deg, #ffd45a, #d9961a);
+            border-color: #ffe08a;
+            color: #1a1204;
+            box-shadow: 0 0 26px rgba(255, 190, 50, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+            transform: translateY(1px);
+        }
+
+        .controls button:active svg,
+        .controls button.active svg {
+            filter: none;
         }
 
         .controls button.stop {
-            background: #3a1c1f;
-            border-color: #5a2a2e;
-            color: #ff9b95;
+            background: linear-gradient(165deg, #2a1411, #140908);
+            border-color: rgba(255, 90, 77, 0.55);
+            color: #ff8a7d;
+        }
+
+        .controls button.stop svg {
+            filter: drop-shadow(0 0 5px rgba(255, 90, 77, 0.6));
         }
 
         .controls button.stop:hover {
-            background: #4a2226;
+            border-color: var(--bad);
+            box-shadow: 0 8px 18px rgba(0, 0, 0, 0.6), 0 0 18px rgba(255, 90, 77, 0.4);
         }
 
         .controls button.stop:active,
         .controls button.stop.active {
-            background: var(--bad);
-            border-color: var(--bad);
+            background: linear-gradient(165deg, #ff7a6b, #d63a2c);
+            border-color: #ffb0a6;
             color: #fff;
+            box-shadow: 0 0 26px rgba(255, 90, 77, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.3);
         }
 
         /* ===== CỘT PHẢI: biểu đồ ===== */
@@ -361,17 +432,18 @@ HTML = """
             flex: 1;
             min-height: 0;
             overflow-y: auto;
-            padding: 12px;
+            padding: 14px;
             display: flex;
             flex-direction: column;
-            gap: 12px;
+            gap: 14px;
         }
 
         .chart-card {
             flex: none;
-            background: var(--bg);
+            background: linear-gradient(165deg, #0d0e11, #08080a);
             border: 1px solid var(--line);
-            border-radius: 4px;
+            border-radius: 10px;
+            box-shadow: inset 0 0 18px rgba(245, 183, 43, 0.04);
         }
 
         .chart-head {
@@ -379,9 +451,16 @@ HTML = """
             justify-content: space-between;
             align-items: baseline;
             gap: 8px;
-            padding: 8px 10px 0;
+            padding: 9px 12px 0;
             font-size: 12px;
             color: var(--muted);
+        }
+
+        .chart-head > span:first-child {
+            font-family: var(--head);
+            font-size: 13px;
+            letter-spacing: 0.06em;
+            color: var(--text);
         }
 
         .chart-head .val {
@@ -418,8 +497,12 @@ HTML = """
         }
 
         ::-webkit-scrollbar-thumb {
-            background: #2a323e;
+            background: rgba(245, 183, 43, 0.28);
             border-radius: 4px;
+        }
+
+        ::-webkit-scrollbar-thumb:hover {
+            background: rgba(245, 183, 43, 0.55);
         }
 
         /* ===== MÀN HÌNH NHỎ: xếp dọc ===== */
@@ -569,7 +652,7 @@ HTML = """
     // BIỂU ĐỒ (vẽ bằng canvas, không cần thư viện/Internet)
     // ==========================================
     const WINDOW_MS = 60 * 1000;
-    const PALETTE = ["#3b82f6", "#3fb950", "#d29922", "#a371f7", "#2dd4bf", "#f778ba"];
+    const PALETTE = ["#ffc83d", "#ff7a3d", "#f3e9d2", "#8fe06a", "#ff5a4d", "#6cc4f0"];
     const PAD = { l: 48, r: 12, t: 10, b: 20 };
 
     const chartsElement = document.getElementById("charts");
@@ -600,8 +683,8 @@ HTML = """
             { f: 1, label: "0s" }
         ];
 
-        ctx.strokeStyle = "#1c232d";
-        ctx.fillStyle = "#7d8794";
+        ctx.strokeStyle = "rgba(245, 183, 43, 0.12)";
+        ctx.fillStyle = "#a8987a";
         ctx.lineWidth = 1;
         ctx.textBaseline = "alphabetic";
 
@@ -752,13 +835,13 @@ HTML = """
         [hi, (hi + lo) / 2, lo].forEach((v) => {
             const y = Math.round(valueToY(v)) + 0.5;
 
-            ctx.strokeStyle = "#1c232d";
+            ctx.strokeStyle = "rgba(245, 183, 43, 0.12)";
             ctx.beginPath();
             ctx.moveTo(PAD.l, y);
             ctx.lineTo(w - PAD.r, y);
             ctx.stroke();
 
-            ctx.fillStyle = "#7d8794";
+            ctx.fillStyle = "#a8987a";
             ctx.fillText(formatNumber(Number(v.toFixed(2))), PAD.l - 8, y);
         });
 
@@ -783,7 +866,10 @@ HTML = """
                 else ctx.lineTo(x, y);
             });
 
+            ctx.shadowColor = s.color;
+            ctx.shadowBlur = 8;
             ctx.stroke();
+            ctx.shadowBlur = 0;
 
             // chỉ tô vùng dưới đường khi biểu đồ có 1 đường
             if (chart.series.length === 1) {
@@ -791,8 +877,11 @@ HTML = """
                 ctx.lineTo(timeToX(last.t, now, w), PAD.t + plotH);
                 ctx.lineTo(timeToX(s.points[0].t, now, w), PAD.t + plotH);
                 ctx.closePath();
-                ctx.globalAlpha = 0.1;
-                ctx.fillStyle = s.color;
+                const grad = ctx.createLinearGradient(0, PAD.t, 0, PAD.t + plotH);
+                grad.addColorStop(0, s.color);
+                grad.addColorStop(1, "rgba(0, 0, 0, 0)");
+                ctx.globalAlpha = 0.3;
+                ctx.fillStyle = grad;
                 ctx.fill();
                 ctx.globalAlpha = 1;
             }
