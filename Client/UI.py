@@ -17,27 +17,26 @@ from aiohttp import web, WSMsgType
 ESP_URL = "ws://192.168.4.1:80/ws"
 ESP_SENSOR_HTTP_URL = "http://192.168.4.1/sensor"
 
-# Địa chỉ camera ESP32-S3-CAM (IP tĩnh .10)
+# Địa chỉ camera ESP32-S3-CAM (IP tĩnh .10 - Wi-Fi AP ESP32-CAR)
 CAMERA_URL = "ws://192.168.4.10/ws"
 CAMERA_MJPEG_URL = "http://192.168.4.10:81/stream"
 
 UI_HOST = "127.0.0.1"
 UI_PORT = 8000
 
-# Đặt None để tắt ping/pong phía PC
 ESP_HEARTBEAT = 15
 ESP_MAX_MSG_SIZE = 64 * 1024
 
 # Gửi lại lệnh đang giữ mỗi KEEPALIVE_S giây (ESP32 tự dừng nếu 1s không nhận lệnh)
 KEEPALIVE_S = 0.3
 
-# Tần suất hỏi dữ liệu 2 cảm biến siêu âm từ ESP32-CAR (giây)
+# Tần suất hỏi dữ liệu siêu âm + MPU6050 từ ESP32-CAR (giây)
 SENSOR_POLL_S = 0.3
 
-# Tay cầm: hysteresis + giới hạn tần suất đổi lệnh
-ON_THRESHOLD = 0.6      # đẩy cần quá mức này mới bắt đầu chạy
-OFF_THRESHOLD = 0.4     # trả cần dưới mức này mới dừng (tăng nếu cần bị drift)
-MIN_INTERVAL = 0.12     # giây, giữa hai lệnh đổi hướng (lệnh "dung" luôn gửi ngay)
+# Tay cầm: hysteresis chống drift + nhạy tương đương ControllerBridge.py
+ON_THRESHOLD = 0.35
+OFF_THRESHOLD = 0.22
+MIN_INTERVAL = 0.10
 
 VALID_COMMANDS = {"len", "xuong", "trai", "phai", "dung"}
 
@@ -47,7 +46,7 @@ uis = set()
 controller_status = "Chưa kết nối"
 controller_last_command = None
 
-active_cmd = "dung"     # lệnh cuối đã gửi tới ESP32 (từ giao diện hoặc tay cầm)
+active_cmd = "dung"
 last_send = 0.0
 
 latest_sensor = None
@@ -109,7 +108,6 @@ HTML = """
             font-size: 14px;
         }
 
-        /* ===== TIÊU ĐỀ ===== */
         h2 {
             width: fit-content;
             margin: 0 auto 16px;
@@ -128,7 +126,6 @@ HTML = """
             box-shadow: var(--glow), inset 0 0 14px rgba(245, 183, 43, 0.1);
         }
 
-        /* ===== BỐ CỤC 3 CỘT ===== */
         .layout {
             display: grid;
             grid-template-columns: 300px 1fr 360px;
@@ -156,6 +153,7 @@ HTML = """
             display: flex;
             align-items: center;
             justify-content: space-between;
+            gap: 8px;
             padding: 11px 16px;
             border-bottom: 1px solid var(--line);
             font-family: var(--head);
@@ -171,7 +169,10 @@ HTML = """
             flex: 1;
         }
 
-        .panel-head > span:last-child:not(:first-child) {
+        .panel-head-tools {
+            display: flex;
+            align-items: center;
+            gap: 8px;
             font-family: "Segoe UI", system-ui, sans-serif;
             font-size: 11px;
             font-weight: 400;
@@ -179,6 +180,21 @@ HTML = """
             text-transform: none;
             color: var(--muted);
             text-shadow: none;
+        }
+
+        .mini-btn {
+            padding: 3px 8px;
+            border-radius: 6px;
+            border: 1px solid var(--line-strong);
+            background: rgba(255, 200, 61, 0.1);
+            color: var(--accent);
+            font-family: var(--mono);
+            font-size: 11px;
+            cursor: pointer;
+        }
+
+        .mini-btn:hover {
+            background: rgba(255, 200, 61, 0.22);
         }
 
         .row {
@@ -240,7 +256,6 @@ HTML = """
             box-shadow: 0 0 8px var(--bad);
         }
 
-        /* ===== CỘT TRÁI: dashboard ===== */
         .dashboard {
             flex: 1;
             min-height: 0;
@@ -289,7 +304,6 @@ HTML = """
             font-size: 13px;
         }
 
-        /* ===== CỘT GIỮA: camera + nút điều khiển ===== */
         .center {
             align-items: center;
         }
@@ -470,7 +484,6 @@ HTML = """
             box-shadow: 0 0 26px rgba(255, 90, 77, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.3);
         }
 
-        /* ===== CỘT PHẢI: cảm biến + biểu đồ ===== */
         .chart-panel {
             flex: 1;
             min-height: 0;
@@ -527,6 +540,21 @@ HTML = """
 
         .sensor-val.rear {
             color: #ff7a3d;
+        }
+
+        .mpu-strip {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+            padding: 6px 8px;
+            margin-bottom: 8px;
+            border-radius: 6px;
+            background: rgba(108, 196, 240, 0.06);
+            border: 1px solid var(--line);
+            font-family: var(--mono);
+            font-size: 11px;
+            color: var(--text);
         }
 
         .sensor-foot {
@@ -714,7 +742,10 @@ HTML = """
             <div class="panel chart-panel">
                 <div class="panel-head">
                     <span>Cảm biến &amp; Biểu đồ</span>
-                    <span id="chartWindow">60 giây gần nhất</span>
+                    <div class="panel-head-tools">
+                        <span id="chartWindow">60s</span>
+                        <button type="button" class="mini-btn" onclick="exportSamplesCSV()" title="Tải file CSV mẫu cảm biến + MPU6050">Xuất CSV</button>
+                    </div>
                 </div>
 
                 <div class="charts" id="charts">
@@ -729,6 +760,7 @@ HTML = """
                                 <div class="sensor-val rear" id="liveBack">-- cm</div>
                             </div>
                         </div>
+                        <div class="mpu-strip" id="liveMpu">MPU6050: Đang chờ dữ liệu...</div>
                         <div class="sensor-foot">
                             <span class="sensor-pill" id="liveLevel">CHỜ DỮ LIỆU</span>
                             <span id="liveSensorMsg">Đang chờ ESP32-CAR...</span>
@@ -756,6 +788,7 @@ HTML = """
 
     const liveFront = document.getElementById("liveFront");
     const liveBack = document.getElementById("liveBack");
+    const liveMpu = document.getElementById("liveMpu");
     const liveLevel = document.getElementById("liveLevel");
     const liveSensorMsg = document.getElementById("liveSensorMsg");
 
@@ -770,8 +803,10 @@ HTML = """
     let activePointerId = null;
     let commandCount = 0;
     const telemetry = {};
+    const sampleBuffer = [];
+    const MAX_SAMPLE_BUFFER = 600;
 
-    const RESERVED_KEYS = ["status", "controller", "active_cmd", "source", "sensor_level", "sensor_status"];
+    const RESERVED_KEYS = ["status", "controller", "active_cmd", "source", "sensor_level", "sensor_status", "mpu_ok"];
 
     function setBadge(element, text) {
         element.textContent = text;
@@ -800,6 +835,28 @@ HTML = """
         document.querySelectorAll(".controls button[data-key]").forEach((button) => {
             button.classList.toggle("active", button.dataset.key === command);
         });
+    }
+
+    function exportSamplesCSV() {
+        if (sampleBuffer.length === 0) {
+            alert("Chưa có mẫu dữ liệu nào để xuất CSV!");
+            return;
+        }
+        const header = "sample,ts_ms,front_cm,rear_cm,ax,ay,az,gx,gy,gz,pitch,roll,temp";
+        const rows = sampleBuffer.map((r, i) => [
+            i + 1, r.ts_ms,
+            r.front ?? "", r.back ?? "",
+            r.ax ?? "", r.ay ?? "", r.az ?? "",
+            r.gx ?? "", r.gy ?? "", r.gz ?? "",
+            r.pitch ?? "", r.roll ?? "", r.temp ?? ""
+        ].join(","));
+        const csv = [header].concat(rows).join("\\n");
+        const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "esp32_car_samples_" + Date.now() + ".csv";
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     }
 
     // ==========================================
@@ -1120,6 +1177,16 @@ HTML = """
             const b = data.back;
             liveBack.textContent = (typeof b === "number" && b > 0) ? b.toFixed(1) + " cm" : "LỖI / --";
         }
+        if ("mpu_ok" in data) {
+            if (data.mpu_ok && typeof data.pitch === "number" && typeof data.roll === "number") {
+                const tStr = typeof data.temp === "number" ? data.temp.toFixed(1) + "°C" : "--";
+                liveMpu.textContent = "MPU6050: Pitch " + data.pitch.toFixed(1) + "° | Roll " + data.roll.toFixed(1) + "° | " + tStr;
+                liveMpu.style.color = "#8fe06a";
+            } else {
+                liveMpu.textContent = "MPU6050: Chưa nhận cảm biến";
+                liveMpu.style.color = "#a8987a";
+            }
+        }
         if (data.sensor_level) {
             const lv = String(data.sensor_level);
             liveLevel.textContent = lv;
@@ -1133,6 +1200,18 @@ HTML = """
     }
 
     function pushTelemetrySamples(data) {
+        if ("front" in data || "mpu_ok" in data) {
+            sampleBuffer.push({
+                ts_ms: Date.now(),
+                front: data.front,
+                back: data.back,
+                ax: data.ax, ay: data.ay, az: data.az,
+                gx: data.gx, gy: data.gy, gz: data.gz,
+                pitch: data.pitch, roll: data.roll, temp: data.temp
+            });
+            if (sampleBuffer.length > MAX_SAMPLE_BUFFER) sampleBuffer.shift();
+        }
+
         const fields = {};
         const flat = {};
 
@@ -1184,7 +1263,7 @@ HTML = """
     setInterval(redrawCharts, 300);
     window.addEventListener("resize", redrawCharts);
 
-    // ===== CAMERA (HỖ TRỢ CẢ WEBSOCKET & MJPEG) =====
+    // ===== CAMERA (WEBSOCKET & MJPEG) =====
     let camMode = CAMERA_URL.startsWith("ws") ? "ws" : "mjpeg";
     let camWs = null;
     let camReconnectTimer = null;
@@ -1404,7 +1483,17 @@ HTML = """
         back: "Cảm biến sau",
         rssi: "Cường độ WiFi",
         sensor_level: "Mức cảnh báo",
-        sensor_status: "Trạng thái"
+        sensor_status: "Trạng thái",
+        mpu_ok: "MPU6050",
+        ax: "Gia tốc X",
+        ay: "Gia tốc Y",
+        az: "Gia tốc Z",
+        gx: "Con quay X",
+        gy: "Con quay Y",
+        gz: "Con quay Z",
+        pitch: "Góc Pitch",
+        roll: "Góc Roll",
+        temp: "Nhiệt độ MPU"
     };
 
     function renderTelemetry() {
@@ -1432,6 +1521,16 @@ HTML = """
                 value.textContent = (typeof raw === "number" && raw > 0) ? raw.toFixed(1) + " cm" : "LỖI / --";
             } else if (key === "rssi") {
                 value.textContent = (typeof raw === "number") ? raw + " dBm" : "--";
+            } else if (key === "mpu_ok") {
+                value.textContent = raw ? "Đã kết nối" : "Chưa nhận";
+            } else if (key === "ax" || key === "ay" || key === "az") {
+                value.textContent = (typeof raw === "number") ? raw.toFixed(3) + " g" : "--";
+            } else if (key === "gx" || key === "gy" || key === "gz") {
+                value.textContent = (typeof raw === "number") ? raw.toFixed(2) + " °/s" : "--";
+            } else if (key === "pitch" || key === "roll") {
+                value.textContent = (typeof raw === "number") ? raw.toFixed(2) + " °" : "--";
+            } else if (key === "temp") {
+                value.textContent = (typeof raw === "number") ? raw.toFixed(2) + " °C" : "--";
             } else if (raw === null || raw === undefined) {
                 value.textContent = "--";
             } else {
@@ -1445,9 +1544,7 @@ HTML = """
     }
 
     function connectUI() {
-        ws = new WebSocket(
-            "ws://" + location.host + "/ws/ui"
-        );
+        ws = new WebSocket("ws://" + location.host + "/ws/ui");
 
         ws.onopen = () => {
             setBadge(uiStatus, "Đã kết nối");
@@ -1585,11 +1682,7 @@ HTML = """
 # ==========================================
 
 def log(*args):
-    print(
-        time.strftime("[%H:%M:%S]"),
-        *args,
-        flush=True
-    )
+    print(time.strftime("[%H:%M:%S]"), *args, flush=True)
 
 
 # ==========================================
@@ -1617,9 +1710,7 @@ async def set_controller_status(status):
 
     controller_status = status
     log("CONTROLLER:", status)
-    await broadcast({
-        "controller": status
-    })
+    await broadcast({"controller": status})
 
 
 async def handle_sensor_payload(data, source="WS"):
@@ -1637,13 +1728,22 @@ async def handle_sensor_payload(data, source="WS"):
         "sensor_status": st
     }
 
+    mpu = data.get("mpu")
+    if isinstance(mpu, dict):
+        mpu_ok = bool(mpu.get("ok") or mpu.get("mpu"))
+        payload["mpu_ok"] = mpu_ok
+        if mpu_ok:
+            for k in ("ax", "ay", "az", "gx", "gy", "gz", "pitch", "roll", "temp"):
+                if k in mpu and mpu[k] is not None:
+                    payload[k] = mpu[k]
+
     first_packet = (latest_sensor is None)
     latest_sensor = payload
     last_sensor_rx = time.monotonic()
 
     if first_packet or lv != last_logged_level:
         last_logged_level = lv
-        log(f"SENSOR ({source}) -> Truoc: {front} | Sau: {rear} | Muc: {lv}")
+        log(f"SENSOR ({source}) -> Truoc: {front} | Sau: {rear} | MPU: {payload.get('mpu_ok')} | Muc: {lv}")
 
     await broadcast(payload)
 
@@ -1702,7 +1802,6 @@ async def keepalive_loop():
 
 
 async def sensor_poll_loop():
-    # Hỏi chủ động {"cmd":"sensor"} qua WebSocket mỗi 0.3s
     while True:
         await asyncio.sleep(SENSOR_POLL_S)
         if esp is not None and not esp.closed:
@@ -1710,7 +1809,6 @@ async def sensor_poll_loop():
 
 
 async def http_sensor_fallback_loop():
-    # Tự động dự phòng kéo trực tiếp từ http://192.168.4.1/sensor nếu WS không trả sensor quá 2s
     timeout = aiohttp.ClientTimeout(total=1.5)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         while True:
@@ -1727,7 +1825,6 @@ async def http_sensor_fallback_loop():
 
 
 async def wifi_rssi_loop():
-    # Đo cường độ sóng Wi-Fi ESP32-CAR trực tiếp từ card mạng Windows
     global latest_rssi
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     warned = False
@@ -1749,14 +1846,12 @@ async def wifi_rssi_loop():
             text = stdout.decode("utf-8", errors="ignore")
 
             rssi = None
-            # Windows 11 bản mới có sẵn dòng "Rssi : -48"
             m_rssi = re.search(r"Rssi\s*:\s*(-?\d+)", text, re.IGNORECASE)
             if m_rssi:
                 val = int(m_rssi.group(1))
                 if -100 <= val <= -10:
                     rssi = val
 
-            # Fallback chuẩn Windows: đổi Signal (%) sang dBm
             if rssi is None:
                 m_sig = re.search(r"(?:Signal|Tín hiệu)\s*:\s*(\d+)\s*%", text, re.IGNORECASE)
                 if m_sig:
@@ -1777,43 +1872,43 @@ async def wifi_rssi_loop():
 
 
 # ==========================================
-# CONTROLLER
+# CONTROLLER (TÍCH HỢP CHUNG 1 WEBSOCKET)
 # ==========================================
 
 def get_controller_command(joystick, current):
-    x_axis = joystick.get_axis(0) if joystick.get_numaxes() > 0 else 0
-    y_axis = joystick.get_axis(1) if joystick.get_numaxes() > 1 else 0
+    # Nút A (0) hoặc B (1) = dừng khẩn cấp
+    n_btn = joystick.get_numbuttons()
+    if (n_btn > 0 and joystick.get_button(0)) or (n_btn > 1 and joystick.get_button(1)):
+        return "dung", True
 
-    if joystick.get_numhats():
+    if joystick.get_numhats() > 0:
         hat_x, hat_y = joystick.get_hat(0)
-
         if hat_y > 0:
-            return "len"
+            return "len", False
         if hat_y < 0:
-            return "xuong"
+            return "xuong", False
         if hat_x < 0:
-            return "trai"
+            return "trai", False
         if hat_x > 0:
-            return "phai"
+            return "phai", False
+
+    x_axis = joystick.get_axis(0) if joystick.get_numaxes() > 0 else 0.0
+    y_axis = joystick.get_axis(1) if joystick.get_numaxes() > 1 else 0.0
 
     threshold = OFF_THRESHOLD if current != "dung" else ON_THRESHOLD
-
     if max(abs(x_axis), abs(y_axis)) < threshold:
-        return "dung"
+        return "dung", False
 
     if abs(y_axis) >= abs(x_axis):
-        return "len" if y_axis < 0 else "xuong"
+        return ("len" if y_axis < 0 else "xuong"), False
 
-    return "trai" if x_axis < 0 else "phai"
+    return ("trai" if x_axis < 0 else "phai"), False
 
 
 async def controller_loop():
     global controller_last_command
 
-    os.environ.setdefault(
-        "SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS",
-        "1"
-    )
+    os.environ["SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS"] = "1"
 
     try:
         import pygame
@@ -1837,27 +1932,32 @@ async def controller_loop():
     try:
         while True:
             command = "dung"
+            emergency_stop = False
 
             try:
-                pygame.event.pump()
+                pygame.event.get()
 
                 if pygame.joystick.get_count() == 0:
                     if joystick is not None:
                         joystick = None
                         await set_controller_status("Đã ngắt kết nối")
+                        if controller_last_command not in (None, "dung"):
+                            await send_motor_command("dung", "CONTROLLER")
+                            controller_last_command = "dung"
                 else:
                     if joystick is None:
                         joystick = pygame.joystick.Joystick(0)
-                        await set_controller_status(
-                            "Đã kết nối: " + joystick.get_name()
-                        )
+                        joystick.init()
+                        controller_last_command = "dung"
+                        await set_controller_status("Đã kết nối: " + joystick.get_name())
                         log(
-                            "AXES:", joystick.get_numaxes(),
+                            "CONTROLLER READY:", joystick.get_name(),
+                            "| AXES:", joystick.get_numaxes(),
                             "| BUTTONS:", joystick.get_numbuttons(),
                             "| HATS:", joystick.get_numhats()
                         )
 
-                    command = get_controller_command(
+                    command, emergency_stop = get_controller_command(
                         joystick,
                         controller_last_command or "dung"
                     )
@@ -1869,13 +1969,17 @@ async def controller_loop():
 
             now = time.monotonic()
 
-            if command != controller_last_command and (
-                command == "dung"
-                or now - ctl_last_sent >= MIN_INTERVAL
-            ):
-                if await send_motor_command(command, "CONTROLLER"):
-                    controller_last_command = command
-                    ctl_last_sent = now
+            if joystick is not None:
+                if emergency_stop and (active_cmd != "dung" or now - ctl_last_sent >= 0.3):
+                    if await send_motor_command("dung", "CONTROLLER (STOP)"):
+                        controller_last_command = "dung"
+                        ctl_last_sent = now
+                elif command != controller_last_command and (
+                    command == "dung" or now - ctl_last_sent >= MIN_INTERVAL
+                ):
+                    if await send_motor_command(command, "CONTROLLER"):
+                        controller_last_command = command
+                        ctl_last_sent = now
 
             await asyncio.sleep(1 / 30)
 
@@ -1904,32 +2008,20 @@ async def index(request):
 # ==========================================
 
 async def ws_ui(request):
-    ws = web.WebSocketResponse(
-        heartbeat=20
-    )
-
+    ws = web.WebSocketResponse(heartbeat=20)
     await ws.prepare(request)
 
     uis.add(ws)
-
     log("UI CONNECTED | TOTAL:", len(uis))
 
-    await ws.send_json({
-        "status": "Đã kết nối máy tính"
-    })
+    await ws.send_json({"status": "Đã kết nối máy tính"})
 
     if esp is not None and not esp.closed:
-        await ws.send_json({
-            "status": "ESP32 da ket noi"
-        })
+        await ws.send_json({"status": "ESP32 da ket noi"})
     else:
-        await ws.send_json({
-            "status": "ESP32 chua ket noi"
-        })
+        await ws.send_json({"status": "ESP32 chua ket noi"})
 
-    await ws.send_json({
-        "controller": controller_status
-    })
+    await ws.send_json({"controller": controller_status})
 
     if latest_sensor is not None:
         await ws.send_json(latest_sensor)
@@ -1939,7 +2031,6 @@ async def ws_ui(request):
 
     try:
         async for msg in ws:
-
             if msg.type == WSMsgType.TEXT:
                 try:
                     command = json.loads(msg.data).get("cmd")
@@ -1951,15 +2042,11 @@ async def ws_ui(request):
                     continue
 
                 if esp is None or esp.closed:
-                    await ws.send_json({
-                        "status": "ESP32 chưa kết nối"
-                    })
+                    await ws.send_json({"status": "ESP32 chưa kết nối"})
                     continue
 
                 if not await send_motor_command(command, "UI"):
-                    await ws.send_json({
-                        "status": "Không gửi được lệnh tới ESP32"
-                    })
+                    await ws.send_json({"status": "Không gửi được lệnh tới ESP32"})
 
             elif msg.type == WSMsgType.ERROR:
                 log("UI WEBSOCKET ERROR:", ws.exception())
@@ -1967,7 +2054,6 @@ async def ws_ui(request):
 
     finally:
         uis.discard(ws)
-
         log("UI DISCONNECTED | TOTAL:", len(uis))
 
     return ws
@@ -1980,15 +2066,9 @@ async def ws_ui(request):
 async def esp_loop():
     global esp, controller_last_command, active_cmd, latest_rssi
 
-    timeout = aiohttp.ClientTimeout(
-        total=None,
-        sock_connect=5
-    )
+    timeout = aiohttp.ClientTimeout(total=None, sock_connect=5)
 
-    async with aiohttp.ClientSession(
-        timeout=timeout
-    ) as session:
-
+    async with aiohttp.ClientSession(timeout=timeout) as session:
         while True:
             connected = False
             reason = "không rõ"
@@ -2010,12 +2090,7 @@ async def esp_loop():
                     started = last_rx = time.monotonic()
 
                     log("ESP32 CONNECTED")
-
-                    await broadcast({
-                        "status": "ESP32 da ket noi"
-                    })
-
-                    # Hỏi ngay 1 nhịp cảm biến ngay khi vừa kết nối
+                    await broadcast({"status": "ESP32 da ket noi"})
                     await send_to_esp('{"cmd":"sensor"}')
 
                     async for msg in ws:
@@ -2034,6 +2109,7 @@ async def esp_loop():
                                     continue
 
                                 if msg_type == "failsafe":
+                                    active_cmd = "dung"
                                     log("ESP32 FAILSAFE:", data.get("msg"))
                                     await broadcast({
                                         "active_cmd": "dung",
@@ -2043,7 +2119,17 @@ async def esp_loop():
                                     continue
 
                                 if msg_type == "error":
-                                    log("ESP32 ERROR:", data.get("msg"))
+                                    err_msg = data.get("msg", "Lỗi từ ESP32")
+                                    log("ESP32 ERROR:", err_msg)
+                                    if data.get("cmd") == "dung":
+                                        active_cmd = "dung"
+                                        await broadcast({
+                                            "active_cmd": "dung",
+                                            "source": "VAT CAN",
+                                            "sensor_status": err_msg
+                                        })
+                                    else:
+                                        await broadcast({"sensor_status": err_msg})
                                     continue
 
                                 log("ESP32 ->", msg.data)
@@ -2056,10 +2142,7 @@ async def esp_loop():
                             reason = "ERROR: " + repr(ws.exception())
                             break
 
-                        elif msg.type in (
-                            WSMsgType.CLOSED,
-                            WSMsgType.CLOSE
-                        ):
+                        elif msg.type in (WSMsgType.CLOSED, WSMsgType.CLOSE):
                             reason = "ESP32 gửi CLOSE"
                             break
 
@@ -2069,7 +2152,6 @@ async def esp_loop():
                         "| exc:", repr(ws.exception()),
                         "| uptime: %.1fs" % (now - started),
                         "| im lặng: %.1fs" % (now - last_rx),
-                        "| heartbeat:", ESP_HEARTBEAT,
                         "| reason:", reason
                     )
 
@@ -2084,10 +2166,7 @@ async def esp_loop():
 
             if connected:
                 log("ESP32 DISCONNECTED")
-
-                await broadcast({
-                    "status": "ESP32 mat ket noi"
-                })
+                await broadcast({"status": "ESP32 mat ket noi"})
 
             await asyncio.sleep(2)
 
@@ -2102,18 +2181,17 @@ async def background(app):
 
     async def status_loop():
         while True:
-            connected = (
-                esp is not None
-                and not esp.closed
-            )
+            connected = (esp is not None and not esp.closed)
             f_val = latest_sensor.get("front") if latest_sensor else "--"
             r_val = latest_sensor.get("back") if latest_sensor else "--"
+            mpu_val = latest_sensor.get("mpu_ok") if latest_sensor else False
             rssi_val = f"{latest_rssi} dBm" if latest_rssi is not None else "--"
 
             log(
                 "STATUS | ESP32:", connected,
                 "| FRONT:", f_val,
                 "| REAR:", r_val,
+                "| MPU:", mpu_val,
                 "| RSSI:", rssi_val,
                 "| UI CLIENTS:", len(uis)
             )
@@ -2143,10 +2221,7 @@ async def background(app):
     for task in tasks:
         task.cancel()
 
-    await asyncio.gather(
-        *tasks,
-        return_exceptions=True
-    )
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 # ==========================================
@@ -2164,7 +2239,7 @@ app.cleanup_ctx.append(background)
 
 
 if __name__ == "__main__":
-    log("STARTING ESP32 CAR UI v3 (CAM + 2 SENSORS + WIFI RSSI)")
+    log("STARTING ESP32 CAR UI v4 (CAM + 2 SENSORS + MPU6050 + CONTROLLER + CSV)")
 
     web.run_app(
         app,
