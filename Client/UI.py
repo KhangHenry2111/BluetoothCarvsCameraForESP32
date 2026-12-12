@@ -1,6 +1,8 @@
 import asyncio
 import json
 import os
+import re
+import subprocess
 import time
 import webbrowser
 
@@ -13,10 +15,11 @@ from aiohttp import web, WSMsgType
 # ==========================================
 
 ESP_URL = "ws://192.168.4.1:80/ws"
+ESP_SENSOR_HTTP_URL = "http://192.168.4.1/sensor"
 
-# Địa chỉ luồng camera (MJPEG), ví dụ ESP32-CAM: "http://192.168.4.2:81/stream"
-# Để chuỗi rỗng "" nếu chưa có camera
-CAMERA_URL = "http://192.168.4.2:81/stream"
+# Địa chỉ camera ESP32-S3-CAM (IP tĩnh .10)
+CAMERA_URL = "ws://192.168.4.10/ws"
+CAMERA_MJPEG_URL = "http://192.168.4.10:81/stream"
 
 UI_HOST = "127.0.0.1"
 UI_PORT = 8000
@@ -28,6 +31,9 @@ ESP_MAX_MSG_SIZE = 64 * 1024
 # Gửi lại lệnh đang giữ mỗi KEEPALIVE_S giây (ESP32 tự dừng nếu 1s không nhận lệnh)
 KEEPALIVE_S = 0.3
 
+# Tần suất hỏi dữ liệu 2 cảm biến siêu âm từ ESP32-CAR (giây)
+SENSOR_POLL_S = 0.3
+
 # Tay cầm: hysteresis + giới hạn tần suất đổi lệnh
 ON_THRESHOLD = 0.6      # đẩy cần quá mức này mới bắt đầu chạy
 OFF_THRESHOLD = 0.4     # trả cần dưới mức này mới dừng (tăng nếu cần bị drift)
@@ -36,12 +42,18 @@ MIN_INTERVAL = 0.12     # giây, giữa hai lệnh đổi hướng (lệnh "dung
 VALID_COMMANDS = {"len", "xuong", "trai", "phai", "dung"}
 
 esp = None
+esp_send_lock = None
 uis = set()
 controller_status = "Chưa kết nối"
 controller_last_command = None
 
 active_cmd = "dung"     # lệnh cuối đã gửi tới ESP32 (từ giao diện hoặc tay cầm)
 last_send = 0.0
+
+latest_sensor = None
+latest_rssi = None
+last_sensor_rx = 0.0
+last_logged_level = None
 
 
 # ==========================================
@@ -86,7 +98,6 @@ HTML = """
             padding: 16px 20px;
             min-height: 100vh;
             background:
-                /* tia sáng vàng chiếu chéo từ góc trên */
                 linear-gradient(112deg, transparent 12%, rgba(255, 190, 70, 0.10) 22%, transparent 34%),
                 linear-gradient(118deg, transparent 30%, rgba(255, 190, 70, 0.07) 38%, transparent 48%),
                 radial-gradient(900px 560px at 18% -8%, rgba(255, 180, 50, 0.30), transparent 62%),
@@ -295,7 +306,8 @@ HTML = """
             overflow: hidden;
         }
 
-        .camera img {
+        .camera img,
+        .camera canvas {
             width: 100%;
             height: 100%;
             object-fit: contain;
@@ -306,7 +318,7 @@ HTML = """
             position: absolute;
             top: 12px;
             left: 12px;
-            z-index: 2;
+            z-index: 3;
             padding: 3px 12px;
             border-radius: 6px;
             font-family: var(--head);
@@ -325,9 +337,47 @@ HTML = """
             box-shadow: var(--glow);
         }
 
+        .cam-bar {
+            position: absolute;
+            top: 10px;
+            right: 10px;
+            z-index: 3;
+            display: flex;
+            gap: 6px;
+            opacity: 0.82;
+            transition: opacity 0.15s;
+        }
+
+        .camera:hover .cam-bar {
+            opacity: 1;
+        }
+
+        .cam-bar button {
+            padding: 4px 8px;
+            border-radius: 6px;
+            border: 1px solid var(--line);
+            background: rgba(8, 8, 10, 0.86);
+            color: var(--text);
+            font-family: var(--mono);
+            font-size: 11px;
+            cursor: pointer;
+        }
+
+        .cam-bar button:hover {
+            border-color: var(--accent);
+            color: var(--accent);
+        }
+
+        .cam-bar button.active {
+            border-color: var(--accent);
+            color: var(--accent);
+            box-shadow: var(--glow);
+        }
+
         .camera .overlay {
             position: absolute;
             inset: 0;
+            z-index: 2;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -420,7 +470,7 @@ HTML = """
             box-shadow: 0 0 26px rgba(255, 90, 77, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.3);
         }
 
-        /* ===== CỘT PHẢI: biểu đồ ===== */
+        /* ===== CỘT PHẢI: cảm biến + biểu đồ ===== */
         .chart-panel {
             flex: 1;
             min-height: 0;
@@ -436,6 +486,79 @@ HTML = """
             display: flex;
             flex-direction: column;
             gap: 14px;
+        }
+
+        .sensor-live {
+            flex: none;
+            background: linear-gradient(165deg, #0d0e11, #08080a);
+            border: 1px solid var(--line-strong);
+            border-radius: 10px;
+            padding: 10px 12px;
+        }
+
+        .sensor-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+            margin-bottom: 8px;
+        }
+
+        .sensor-box {
+            background: rgba(255, 200, 61, 0.04);
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            padding: 8px 10px;
+        }
+
+        .sensor-lbl {
+            font-size: 11px;
+            color: var(--muted);
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+        }
+
+        .sensor-val {
+            font-family: var(--mono);
+            font-size: 20px;
+            font-weight: 700;
+            color: var(--accent);
+            margin-top: 2px;
+        }
+
+        .sensor-val.rear {
+            color: #ff7a3d;
+        }
+
+        .sensor-foot {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 12px;
+            color: var(--muted);
+        }
+
+        .sensor-pill {
+            flex: none;
+            padding: 2px 8px;
+            border-radius: 999px;
+            font-family: var(--head);
+            font-size: 11px;
+            letter-spacing: 0.08em;
+            background: rgba(255, 200, 61, 0.14);
+            color: var(--warn);
+            border: 1px solid var(--line-strong);
+        }
+
+        .sensor-pill[data-level="ok"] {
+            background: rgba(143, 224, 106, 0.14);
+            color: var(--ok);
+            border-color: rgba(143, 224, 106, 0.5);
+        }
+
+        .sensor-pill[data-level="bad"] {
+            background: rgba(255, 90, 77, 0.16);
+            color: var(--bad);
+            border-color: rgba(255, 90, 77, 0.6);
         }
 
         .chart-card {
@@ -505,7 +628,6 @@ HTML = """
             background: rgba(245, 183, 43, 0.55);
         }
 
-        /* ===== MÀN HÌNH NHỎ: xếp dọc ===== */
         @media (max-width: 1000px) {
             .layout {
                 grid-template-columns: 1fr;
@@ -550,7 +672,15 @@ HTML = """
         <div class="col center">
             <div class="camera">
                 <div class="tag" id="camTag" data-state="off">OFFLINE</div>
-                <img id="cam" alt="camera">
+                <div class="cam-bar">
+                    <button type="button" id="btnCamMode" onclick="toggleCamMode()" title="Đổi giữa WebSocket và MJPEG">WS</button>
+                    <button type="button" id="btnResQvga" class="active" onclick="sendCamCmd('qvga')">QVGA</button>
+                    <button type="button" id="btnResVga" onclick="sendCamCmd('vga')">VGA</button>
+                    <button type="button" onclick="sendCamCmd('vflip')" title="Lật dọc">Lật</button>
+                    <button type="button" onclick="startCamera()" title="Kết nối lại camera">↻</button>
+                </div>
+                <canvas id="camCanvas" width="320" height="240" style="display:none;"></canvas>
+                <img id="cam" alt="camera" style="display:none;">
                 <div class="overlay" id="camOverlay">Chưa có hình camera</div>
             </div>
 
@@ -579,15 +709,31 @@ HTML = """
             </div>
         </div>
 
-        <!-- ===== PHẢI: biểu đồ ===== -->
+        <!-- ===== PHẢI: cảm biến + biểu đồ ===== -->
         <div class="col right">
             <div class="panel chart-panel">
                 <div class="panel-head">
-                    <span>Biểu đồ</span>
+                    <span>Cảm biến &amp; Biểu đồ</span>
                     <span id="chartWindow">60 giây gần nhất</span>
                 </div>
 
                 <div class="charts" id="charts">
+                    <div class="sensor-live">
+                        <div class="sensor-grid">
+                            <div class="sensor-box">
+                                <div class="sensor-lbl">Cảm biến Trước</div>
+                                <div class="sensor-val" id="liveFront">-- cm</div>
+                            </div>
+                            <div class="sensor-box">
+                                <div class="sensor-lbl">Cảm biến Sau</div>
+                                <div class="sensor-val rear" id="liveBack">-- cm</div>
+                            </div>
+                        </div>
+                        <div class="sensor-foot">
+                            <span class="sensor-pill" id="liveLevel">CHỜ DỮ LIỆU</span>
+                            <span id="liveSensorMsg">Đang chờ ESP32-CAR...</span>
+                        </div>
+                    </div>
                 </div>
             </div>
         </div>
@@ -596,6 +742,7 @@ HTML = """
 
 <script>
     const CAMERA_URL = "__CAMERA_URL__";
+    const CAMERA_MJPEG_URL = "__CAMERA_MJPEG_URL__";
 
     const uiStatus = document.getElementById("uiStatus");
 
@@ -607,16 +754,24 @@ HTML = """
     const dashController = document.getElementById("dashController");
     const telemetryElement = document.getElementById("telemetry");
 
+    const liveFront = document.getElementById("liveFront");
+    const liveBack = document.getElementById("liveBack");
+    const liveLevel = document.getElementById("liveLevel");
+    const liveSensorMsg = document.getElementById("liveSensorMsg");
+
     const cam = document.getElementById("cam");
+    const camCanvas = document.getElementById("camCanvas");
+    const camCtx = camCanvas.getContext("2d", { alpha: false });
     const camOverlay = document.getElementById("camOverlay");
     const camTag = document.getElementById("camTag");
+    const btnCamMode = document.getElementById("btnCamMode");
 
     let ws = null;
     let activePointerId = null;
     let commandCount = 0;
     const telemetry = {};
 
-    const RESERVED_KEYS = ["status", "controller", "active_cmd", "source"];
+    const RESERVED_KEYS = ["status", "controller", "active_cmd", "source", "sensor_level", "sensor_status"];
 
     function setBadge(element, text) {
         element.textContent = text;
@@ -637,7 +792,6 @@ HTML = """
         element.dataset.state = state;
     }
 
-    // Không còn khung log trên giao diện, xem log ở Console (F12) hoặc terminal chạy Python
     function addLog(message) {
         console.log("[" + new Date().toLocaleTimeString("vi-VN", { hour12: false }) + "] " + message);
     }
@@ -710,12 +864,11 @@ HTML = """
         return Math.abs(v) >= 100 ? v.toFixed(1) : v.toFixed(2);
     }
 
-    // ===== ĐỊNH NGHĨA BIỂU ĐỒ CỐ ĐỊNH =====
     const CHART_DEFS = [
+        { id: "dist", title: "Khoảng cách Trước & Sau", unit: "cm", min: 0, max: 60, tall: true,
+          series: [{ key: "front", label: "Trước" }, { key: "back", label: "Sau" }] },
         { id: "rssi", title: "Cường độ WiFi", unit: "dBm", min: -100, max: -30,
           series: [{ key: "rssi", label: "RSSI" }] },
-        { id: "dist", title: "Khoảng cách", unit: "cm", min: 0, max: 50,
-          series: [{ key: "front", label: "Trước" }, { key: "back", label: "Sau" }] },
         { id: "accel", title: "MPU6050 - Gia tốc", unit: "g",
           series: [{ key: "ax", label: "X" }, { key: "ay", label: "Y" }, { key: "az", label: "Z" }] },
         { id: "gyro", title: "MPU6050 - Con quay", unit: "°/s",
@@ -726,7 +879,7 @@ HTML = """
           series: [{ key: "temp", label: "Temp" }] }
     ];
 
-    const keyIndex = {};   // key -> { chart, series }
+    const keyIndex = {};
     const seriesCharts = {};
 
     function buildChart(def) {
@@ -743,7 +896,7 @@ HTML = """
         legend.className = "legend";
 
         const canvas = document.createElement("canvas");
-        canvas.className = "chart-canvas";
+        canvas.className = def.tall ? "chart-canvas tall" : "chart-canvas";
 
         head.appendChild(title);
         head.appendChild(legend);
@@ -770,7 +923,6 @@ HTML = """
 
     CHART_DEFS.forEach((def) => { seriesCharts[def.id] = buildChart(def); });
 
-    // Trường lạ (không có trong CHART_DEFS) vẫn tự tạo biểu đồ
     function ensureAutoChart(key) {
         if (keyIndex[key]) return keyIndex[key];
 
@@ -823,7 +975,6 @@ HTML = """
             hi += pad;
         }
 
-        // Trục cố định (nếu có) nhưng vẫn mở rộng khi dữ liệu vượt ra ngoài
         if (def.min !== undefined) lo = Math.min(def.min, dMin);
         if (def.max !== undefined) hi = Math.max(def.max, dMax);
 
@@ -871,7 +1022,6 @@ HTML = """
             ctx.stroke();
             ctx.shadowBlur = 0;
 
-            // chỉ tô vùng dưới đường khi biểu đồ có 1 đường
             if (chart.series.length === 1) {
                 const last = s.points[s.points.length - 1];
                 ctx.lineTo(timeToX(last.t, now, w), PAD.t + plotH);
@@ -903,6 +1053,27 @@ HTML = """
         });
     }
 
+    function updateSensorLiveCard(data) {
+        if ("front" in data) {
+            const f = data.front;
+            liveFront.textContent = (typeof f === "number" && f > 0) ? f.toFixed(1) + " cm" : "LỖI / --";
+        }
+        if ("back" in data) {
+            const b = data.back;
+            liveBack.textContent = (typeof b === "number" && b > 0) ? b.toFixed(1) + " cm" : "LỖI / --";
+        }
+        if (data.sensor_level) {
+            const lv = String(data.sensor_level);
+            liveLevel.textContent = lv;
+            if (lv === "AN TOAN") liveLevel.dataset.level = "ok";
+            else if (lv === "NGUY HIEM" || lv === "LOI") liveLevel.dataset.level = "bad";
+            else liveLevel.dataset.level = "warn";
+        }
+        if (data.sensor_status) {
+            liveSensorMsg.textContent = String(data.sensor_status);
+        }
+    }
+
     function pushTelemetrySamples(data) {
         const fields = {};
         const flat = {};
@@ -917,22 +1088,27 @@ HTML = """
 
         Object.keys(flat).forEach((fullKey) => {
             const raw = flat[fullKey];
+            const key = fullKey.split(".").pop();
+
+            if (key === "front" || key === "back") {
+                const entry = ensureAutoChart(key);
+                if (raw === null || raw === undefined || !isFinite(Number(raw)) || Number(raw) <= 0) {
+                    entry.series.labelEl.textContent = entry.series.label + " --";
+                    return;
+                }
+                const num = Number(raw);
+                entry.series.points.push({ t: now, v: num });
+                entry.series.labelEl.textContent = entry.series.label + " " + num.toFixed(1);
+                return;
+            }
+
             const number = typeof raw === "number"
                 ? raw
                 : (typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN);
 
             if (!isFinite(number)) return;
 
-            // "mpu.ax" cũng khớp với "ax"
-            const key = fullKey.split(".").pop();
             const entry = ensureAutoChart(key);
-
-            // Cảm biến khoảng cách trả -1 / 0 khi không đo được thì bỏ qua
-            if ((key === "front" || key === "back") && number <= 0) {
-                entry.series.labelEl.textContent = entry.series.label + " --";
-                return;
-            }
-
             entry.series.points.push({ t: now, v: number });
             entry.series.labelEl.textContent = entry.series.label + " " + formatNumber(number);
         });
@@ -942,37 +1118,212 @@ HTML = """
         Object.keys(seriesCharts).forEach((id) => drawSeriesChart(seriesCharts[id]));
     }
 
-    setInterval(redrawCharts, 500);
+    setInterval(redrawCharts, 300);
     window.addEventListener("resize", redrawCharts);
 
-    // ===== CAMERA =====
-    function setCameraTag(live) {
+    // ===== CAMERA (HỖ TRỢ CẢ WEBSOCKET & MJPEG) =====
+    let camMode = CAMERA_URL.startsWith("ws") ? "ws" : "mjpeg";
+    let camWs = null;
+    let camReconnectTimer = null;
+    let camRendering = false;
+    let camFrames = 0;
+    let camFps = 0;
+    let camLastFrameAt = 0;
+
+    function setCameraTag(live, extra) {
         camTag.dataset.state = live ? "live" : "off";
-        camTag.textContent = live ? "LIVE" : "OFFLINE";
+        camTag.textContent = live ? (extra ? "LIVE · " + extra : "LIVE") : "OFFLINE";
+    }
+
+    function stopCamera() {
+        if (camReconnectTimer) {
+            clearTimeout(camReconnectTimer);
+            camReconnectTimer = null;
+        }
+        if (camWs) {
+            try { camWs.onclose = null; camWs.onerror = null; camWs.close(); } catch (_) {}
+            camWs = null;
+        }
+        cam.onload = null;
+        cam.onerror = null;
+        cam.removeAttribute("src");
+        camRendering = false;
+        camFrames = 0;
+        camFps = 0;
+    }
+
+    function reqNextCamFrame() {
+        if (camWs && camWs.readyState === WebSocket.OPEN) {
+            camWs.send("f");
+        }
+    }
+
+    function sendCamCmd(cmd) {
+        if (cmd === "qvga" || cmd === "vga") {
+            document.getElementById("btnResQvga").classList.toggle("active", cmd === "qvga");
+            document.getElementById("btnResVga").classList.toggle("active", cmd === "vga");
+        }
+        if (camMode === "ws" && camWs && camWs.readyState === WebSocket.OPEN) {
+            camWs.send(cmd);
+            addLog("Camera WS cmd: " + cmd);
+        } else if (camMode === "mjpeg") {
+            try {
+                const u = new URL(CAMERA_MJPEG_URL);
+                fetch("http://" + u.hostname + "/cmd?act=" + encodeURIComponent(cmd), { mode: "no-cors" }).catch(() => {});
+                addLog("Camera HTTP cmd: " + cmd);
+            } catch (_) {}
+        }
+    }
+
+    function toggleCamMode() {
+        camMode = (camMode === "ws") ? "mjpeg" : "ws";
+        startCamera();
     }
 
     function startCamera() {
-        if (!CAMERA_URL) {
-            camOverlay.textContent = "Chưa cấu hình CAMERA_URL";
-            return;
-        }
+        stopCamera();
+        btnCamMode.textContent = camMode === "ws" ? "WS" : "MJPEG";
+        btnCamMode.classList.add("active");
 
-        camOverlay.style.display = "flex";
-        camOverlay.textContent = "Đang kết nối camera...";
-        cam.src = CAMERA_URL + (CAMERA_URL.includes("?") ? "&" : "?") + "t=" + Date.now();
+        if (camMode === "ws") {
+            if (!CAMERA_URL) {
+                camOverlay.style.display = "flex";
+                camOverlay.textContent = "Chưa cấu hình CAMERA_URL";
+                setCameraTag(false);
+                return;
+            }
+
+            cam.style.display = "none";
+            camCanvas.style.display = "block";
+            camOverlay.style.display = "flex";
+            camOverlay.textContent = "Đang kết nối camera WebSocket...";
+            setCameraTag(false);
+
+            camWs = new WebSocket(CAMERA_URL);
+            camWs.binaryType = "blob";
+
+            camWs.onopen = () => {
+                camLastFrameAt = Date.now();
+                camOverlay.textContent = "Đã nối WS - đang chờ khung hình...";
+                camWs.send("t");
+                reqNextCamFrame();
+            };
+
+            camWs.onclose = () => {
+                setCameraTag(false);
+                camOverlay.style.display = "flex";
+                camOverlay.textContent = "Mất kết nối camera WS - đang thử lại...";
+                camReconnectTimer = setTimeout(startCamera, 2000);
+            };
+
+            camWs.onerror = () => {
+                try { camWs.close(); } catch (_) {}
+            };
+
+            camWs.onmessage = (ev) => {
+                if (typeof ev.data === "string") {
+                    try {
+                        const d = JSON.parse(ev.data);
+                        if (d.err) {
+                            camOverlay.style.display = "flex";
+                            camOverlay.textContent = "Lỗi camera (" + d.err + ") - đang thử lại...";
+                            setTimeout(reqNextCamFrame, 400);
+                        }
+                    } catch (_) {}
+                    return;
+                }
+
+                camLastFrameAt = Date.now();
+                if (camRendering) return;
+                camRendering = true;
+
+                const blob = ev.data;
+                if (window.createImageBitmap) {
+                    createImageBitmap(blob).then((bmp) => {
+                        if (camCanvas.width !== bmp.width || camCanvas.height !== bmp.height) {
+                            camCanvas.width = bmp.width;
+                            camCanvas.height = bmp.height;
+                        }
+                        camCtx.drawImage(bmp, 0, 0);
+                        bmp.close();
+                        camOverlay.style.display = "none";
+                        camFrames += 1;
+                        camRendering = false;
+                        reqNextCamFrame();
+                    }).catch(() => {
+                        camRendering = false;
+                        setTimeout(reqNextCamFrame, 120);
+                    });
+                } else {
+                    const url = URL.createObjectURL(blob);
+                    const img = new Image();
+                    img.onload = () => {
+                        if (camCanvas.width !== img.width || camCanvas.height !== img.height) {
+                            camCanvas.width = img.width;
+                            camCanvas.height = img.height;
+                        }
+                        camCtx.drawImage(img, 0, 0);
+                        URL.revokeObjectURL(url);
+                        camOverlay.style.display = "none";
+                        camFrames += 1;
+                        camRendering = false;
+                        reqNextCamFrame();
+                    };
+                    img.onerror = () => {
+                        URL.revokeObjectURL(url);
+                        camRendering = false;
+                        setTimeout(reqNextCamFrame, 120);
+                    };
+                    img.src = url;
+                }
+            };
+        } else {
+            if (!CAMERA_MJPEG_URL) {
+                camOverlay.style.display = "flex";
+                camOverlay.textContent = "Chưa cấu hình CAMERA_MJPEG_URL";
+                setCameraTag(false);
+                return;
+            }
+
+            camCanvas.style.display = "none";
+            cam.style.display = "block";
+            camOverlay.style.display = "flex";
+            camOverlay.textContent = "Đang kết nối camera MJPEG...";
+            setCameraTag(false);
+
+            cam.onload = () => {
+                camOverlay.style.display = "none";
+                setCameraTag(true, "MJPEG");
+            };
+
+            cam.onerror = () => {
+                camOverlay.style.display = "flex";
+                camOverlay.textContent = "Không có hình MJPEG - đang thử lại...";
+                setCameraTag(false);
+                camReconnectTimer = setTimeout(startCamera, 3000);
+            };
+
+            cam.src = CAMERA_MJPEG_URL + (CAMERA_MJPEG_URL.includes("?") ? "&" : "?") + "t=" + Date.now();
+        }
     }
 
-    cam.onload = () => {
-        camOverlay.style.display = "none";
-        setCameraTag(true);
-    };
+    setInterval(() => {
+        if (camMode !== "ws") return;
+        camFps = camFrames;
+        camFrames = 0;
 
-    cam.onerror = () => {
-        camOverlay.style.display = "flex";
-        camOverlay.textContent = "Không có hình camera - đang thử lại...";
-        setCameraTag(false);
-        setTimeout(startCamera, 3000);
-    };
+        if (camWs && camWs.readyState === WebSocket.OPEN) {
+            const idle = Date.now() - camLastFrameAt;
+            if (camFps > 0) {
+                setCameraTag(true, camFps + " FPS");
+            }
+            if (idle > 6000) {
+                try { camWs.close(); } catch (_) {}
+            } else if (idle > 2000) {
+                reqNextCamFrame();
+            }
+        }
+    }, 1000);
 
     // ===== DASHBOARD =====
     function updateCommandDashboard(command, source) {
@@ -984,6 +1335,14 @@ HTML = """
         dashTime.textContent = new Date().toLocaleTimeString("vi-VN", { hour12: false });
         highlightKey(command);
     }
+
+    const FIELD_LABELS = {
+        front: "Cảm biến trước",
+        back: "Cảm biến sau",
+        rssi: "Cường độ WiFi",
+        sensor_level: "Mức cảnh báo",
+        sensor_status: "Trạng thái"
+    };
 
     function renderTelemetry() {
         const keys = Object.keys(telemetry);
@@ -1002,12 +1361,19 @@ HTML = """
             row.className = "row";
 
             const name = document.createElement("span");
-            name.textContent = key;
+            name.textContent = FIELD_LABELS[key] || key;
 
             const value = document.createElement("span");
             const raw = telemetry[key];
-            value.textContent =
-                typeof raw === "object" ? JSON.stringify(raw) : String(raw);
+            if (key === "front" || key === "back") {
+                value.textContent = (typeof raw === "number" && raw > 0) ? raw.toFixed(1) + " cm" : "LỖI / --";
+            } else if (key === "rssi") {
+                value.textContent = (typeof raw === "number") ? raw + " dBm" : "--";
+            } else if (raw === null || raw === undefined) {
+                value.textContent = "--";
+            } else {
+                value.textContent = typeof raw === "object" ? JSON.stringify(raw) : String(raw);
+            }
 
             row.appendChild(name);
             row.appendChild(value);
@@ -1047,14 +1413,14 @@ HTML = """
                     addLog("Controller: " + data.controller);
                 }
 
-                // Lệnh thực tế server đã gửi tới ESP32 (từ giao diện hoặc tay cầm)
                 if (data.active_cmd) {
                     updateCommandDashboard(data.active_cmd, data.source);
                 }
 
-                // Mọi trường khác ESP32 gửi lên (tốc độ, pin, khoảng cách...) đưa vào dashboard + biểu đồ
+                updateSensorLiveCard(data);
+
                 Object.keys(data).forEach((key) => {
-                    if (!RESERVED_KEYS.includes(key)) {
+                    if (!["status", "controller", "active_cmd", "source"].includes(key)) {
                         telemetry[key] = data[key];
                     }
                 });
@@ -1086,7 +1452,6 @@ HTML = """
         }
 
         ws.send(JSON.stringify({ cmd: command }));
-
         addLog("Gửi lệnh: " + command);
     }
 
@@ -1174,7 +1539,6 @@ async def broadcast(data):
     for ws in list(uis):
         try:
             await ws.send_json(data)
-
         except Exception:
             disconnected.append(ws)
 
@@ -1195,22 +1559,59 @@ async def set_controller_status(status):
     })
 
 
+async def handle_sensor_payload(data, source="WS"):
+    global latest_sensor, last_sensor_rx, last_logged_level
+
+    front = data.get("front")
+    rear = data.get("rear") if "rear" in data else data.get("back")
+    lv = data.get("level", "--")
+    st = data.get("status", "")
+
+    payload = {
+        "front": front,
+        "back": rear,
+        "sensor_level": lv,
+        "sensor_status": st
+    }
+
+    first_packet = (latest_sensor is None)
+    latest_sensor = payload
+    last_sensor_rx = time.monotonic()
+
+    if first_packet or lv != last_logged_level:
+        last_logged_level = lv
+        log(f"SENSOR ({source}) -> Truoc: {front} | Sau: {rear} | Muc: {lv}")
+
+    await broadcast(payload)
+
+
 # ==========================================
-# SEND COMMAND TO ESP32 (dùng chung cho giao diện, tay cầm, keepalive)
+# SEND TO ESP32 (AN TOÀN ĐA LUỒNG)
 # ==========================================
 
-async def send_motor_command(command, source="PC", quiet=False):
-    global active_cmd, last_send
-
+async def send_to_esp(payload_str):
     if esp is None or esp.closed:
         return False
 
     try:
-        await esp.send_str(json.dumps({
-            "cmd": command
-        }))
+        if esp_send_lock is not None:
+            async with esp_send_lock:
+                if esp is None or esp.closed:
+                    return False
+                await esp.send_str(payload_str)
+        else:
+            await esp.send_str(payload_str)
+        return True
     except Exception as e:
-        log("SEND COMMAND ERROR:", repr(e))
+        log("SEND ESP32 ERROR:", repr(e))
+        return False
+
+
+async def send_motor_command(command, source="PC", quiet=False):
+    global active_cmd, last_send
+
+    ok = await send_to_esp(json.dumps({"cmd": command}))
+    if not ok:
         return False
 
     active_cmd = command
@@ -1218,8 +1619,6 @@ async def send_motor_command(command, source="PC", quiet=False):
 
     if not quiet:
         log(source, "-> ESP32:", command)
-
-        # Báo cho dashboard biết lệnh thực tế vừa gửi (kể cả từ tay cầm)
         await broadcast({
             "active_cmd": command,
             "source": source
@@ -1229,7 +1628,6 @@ async def send_motor_command(command, source="PC", quiet=False):
 
 
 async def keepalive_loop():
-    # Khi đang giữ một hướng, gửi lại lệnh đó để ESP32 không kích hoạt failsafe
     while True:
         await asyncio.sleep(0.1)
 
@@ -1238,6 +1636,81 @@ async def keepalive_loop():
             and time.monotonic() - last_send >= KEEPALIVE_S
         ):
             await send_motor_command(active_cmd, quiet=True)
+
+
+async def sensor_poll_loop():
+    # Hỏi chủ động {"cmd":"sensor"} qua WebSocket mỗi 0.3s
+    while True:
+        await asyncio.sleep(SENSOR_POLL_S)
+        if esp is not None and not esp.closed:
+            await send_to_esp('{"cmd":"sensor"}')
+
+
+async def http_sensor_fallback_loop():
+    # Tự động dự phòng kéo trực tiếp từ http://192.168.4.1/sensor nếu WS không trả sensor quá 2s
+    timeout = aiohttp.ClientTimeout(total=1.5)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        while True:
+            await asyncio.sleep(0.6)
+            if time.monotonic() - last_sensor_rx <= 2.0:
+                continue
+            try:
+                async with session.get(ESP_SENSOR_HTTP_URL) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        await handle_sensor_payload(data, source="HTTP")
+            except Exception:
+                pass
+
+
+async def wifi_rssi_loop():
+    # Đo cường độ sóng Wi-Fi ESP32-CAR trực tiếp từ card mạng Windows
+    global latest_rssi
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    warned = False
+
+    while True:
+        await asyncio.sleep(1.0)
+        if esp is None or esp.closed:
+            latest_rssi = None
+            continue
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "netsh", "wlan", "show", "interfaces",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                creationflags=creationflags
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+            text = stdout.decode("utf-8", errors="ignore")
+
+            rssi = None
+            # Windows 11 bản mới có sẵn dòng "Rssi : -48"
+            m_rssi = re.search(r"Rssi\s*:\s*(-?\d+)", text, re.IGNORECASE)
+            if m_rssi:
+                val = int(m_rssi.group(1))
+                if -100 <= val <= -10:
+                    rssi = val
+
+            # Fallback chuẩn Windows: đổi Signal (%) sang dBm
+            if rssi is None:
+                m_sig = re.search(r"(?:Signal|Tín hiệu)\s*:\s*(\d+)\s*%", text, re.IGNORECASE)
+                if m_sig:
+                    pct = int(m_sig.group(1))
+                    rssi = round((pct / 2.0) - 100.0, 1)
+
+            if rssi is not None:
+                warned = False
+                latest_rssi = rssi
+                await broadcast({"rssi": rssi})
+            elif not warned:
+                warned = True
+                log("WIFI RSSI: Khong doc duoc tu netsh (kiem tra quyen Location tren Windows 11)")
+        except Exception as e:
+            if not warned:
+                warned = True
+                log("WIFI RSSI ERROR:", repr(e))
 
 
 # ==========================================
@@ -1260,8 +1733,6 @@ def get_controller_command(joystick, current):
         if hat_x > 0:
             return "phai"
 
-    # Hysteresis: đang dừng thì cần đẩy mạnh hơn mới chạy,
-    # đang chạy thì phải trả cần thấp hơn mới dừng
     threshold = OFF_THRESHOLD if current != "dung" else ON_THRESHOLD
 
     if max(abs(x_axis), abs(y_axis)) < threshold:
@@ -1354,9 +1825,14 @@ async def controller_loop():
 # ==========================================
 
 async def index(request):
+    html = (
+        HTML.replace("__CAMERA_URL__", CAMERA_URL)
+            .replace("__CAMERA_MJPEG_URL__", CAMERA_MJPEG_URL)
+    )
     return web.Response(
-        text=HTML.replace("__CAMERA_URL__", CAMERA_URL),
-        content_type="text/html"
+        text=html,
+        content_type="text/html",
+        headers={"Cache-Control": "no-store"}
     )
 
 
@@ -1391,6 +1867,12 @@ async def ws_ui(request):
     await ws.send_json({
         "controller": controller_status
     })
+
+    if latest_sensor is not None:
+        await ws.send_json(latest_sensor)
+
+    if latest_rssi is not None:
+        await ws.send_json({"rssi": latest_rssi})
 
     try:
         async for msg in ws:
@@ -1433,7 +1915,7 @@ async def ws_ui(request):
 # ==========================================
 
 async def esp_loop():
-    global esp, controller_last_command, active_cmd
+    global esp, controller_last_command, active_cmd, latest_rssi
 
     timeout = aiohttp.ClientTimeout(
         total=None,
@@ -1470,14 +1952,38 @@ async def esp_loop():
                         "status": "ESP32 da ket noi"
                     })
 
+                    # Hỏi ngay 1 nhịp cảm biến ngay khi vừa kết nối
+                    await send_to_esp('{"cmd":"sensor"}')
+
                     async for msg in ws:
                         last_rx = time.monotonic()
 
                         if msg.type == WSMsgType.TEXT:
-                            log("ESP32 ->", msg.data)
-
                             try:
                                 data = json.loads(msg.data)
+                                msg_type = data.get("type")
+
+                                if msg_type == "sensor":
+                                    await handle_sensor_payload(data, source="WS")
+                                    continue
+
+                                if msg_type == "ack":
+                                    continue
+
+                                if msg_type == "failsafe":
+                                    log("ESP32 FAILSAFE:", data.get("msg"))
+                                    await broadcast({
+                                        "active_cmd": "dung",
+                                        "source": "FAILSAFE",
+                                        "sensor_status": data.get("msg", "Failsafe dừng xe")
+                                    })
+                                    continue
+
+                                if msg_type == "error":
+                                    log("ESP32 ERROR:", data.get("msg"))
+                                    continue
+
+                                log("ESP32 ->", msg.data)
                                 await broadcast(data)
 
                             except Exception as e:
@@ -1511,6 +2017,7 @@ async def esp_loop():
                 esp = None
                 controller_last_command = None
                 active_cmd = "dung"
+                latest_rssi = None
 
             if connected:
                 log("ESP32 DISCONNECTED")
@@ -1527,6 +2034,8 @@ async def esp_loop():
 # ==========================================
 
 async def background(app):
+    global esp_send_lock
+    esp_send_lock = asyncio.Lock()
 
     async def status_loop():
         while True:
@@ -1534,12 +2043,16 @@ async def background(app):
                 esp is not None
                 and not esp.closed
             )
+            f_val = latest_sensor.get("front") if latest_sensor else "--"
+            r_val = latest_sensor.get("back") if latest_sensor else "--"
+            rssi_val = f"{latest_rssi} dBm" if latest_rssi is not None else "--"
 
             log(
-                "STATUS | ESP32:",
-                connected,
-                "| UI CLIENTS:",
-                len(uis)
+                "STATUS | ESP32:", connected,
+                "| FRONT:", f_val,
+                "| REAR:", r_val,
+                "| RSSI:", rssi_val,
+                "| UI CLIENTS:", len(uis)
             )
 
             await asyncio.sleep(5)
@@ -1548,7 +2061,10 @@ async def background(app):
         asyncio.create_task(esp_loop()),
         asyncio.create_task(status_loop()),
         asyncio.create_task(controller_loop()),
-        asyncio.create_task(keepalive_loop())
+        asyncio.create_task(keepalive_loop()),
+        asyncio.create_task(sensor_poll_loop()),
+        asyncio.create_task(http_sensor_fallback_loop()),
+        asyncio.create_task(wifi_rssi_loop())
     ]
 
     asyncio.get_running_loop().call_later(
@@ -1585,7 +2101,7 @@ app.cleanup_ctx.append(background)
 
 
 if __name__ == "__main__":
-    log("STARTING ESP32 CAR UI")
+    log("STARTING ESP32 CAR UI v3 (CAM + 2 SENSORS + WIFI RSSI)")
 
     web.run_app(
         app,
