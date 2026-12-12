@@ -808,6 +808,9 @@ HTML = """
     const WINDOW_MS = 60 * 1000;
     const PALETTE = ["#ffc83d", "#ff7a3d", "#f3e9d2", "#8fe06a", "#ff5a4d", "#6cc4f0"];
     const PAD = { l: 48, r: 12, t: 10, b: 20 };
+    const DISTANCE_CHART_MAX_CM = 60;
+    const DISTANCE_ALERT_CM = 12;
+    const DISTANCE_ALERT_COLOR = "#ff5a4d";
 
     const chartsElement = document.getElementById("charts");
 
@@ -865,7 +868,7 @@ HTML = """
     }
 
     const CHART_DEFS = [
-        { id: "dist", title: "Khoảng cách Trước & Sau", unit: "cm", min: 0, max: 60, tall: true,
+        { id: "dist", title: "Khoảng cách Trước & Sau", unit: "cm", min: 0, max: DISTANCE_CHART_MAX_CM, tall: true,
           series: [{ key: "front", label: "Trước" }, { key: "back", label: "Sau" }] },
         { id: "rssi", title: "Cường độ WiFi", unit: "dBm", min: -100, max: -30,
           series: [{ key: "rssi", label: "RSSI" }] },
@@ -913,7 +916,7 @@ HTML = """
             label.textContent = s.label + " -";
             legend.appendChild(label);
 
-            const item = { key: s.key, label: s.label, color: color, points: [], labelEl: label };
+            const item = { key: s.key, label: s.label, color: color, points: [], currentValue: null, labelEl: label };
             chart.series.push(item);
             keyIndex[s.key] = { chart: chart, series: item };
         });
@@ -946,6 +949,61 @@ HTML = """
         const t0 = now - WINDOW_MS;
         const plotH = h - PAD.t - PAD.b;
         const def = chart.def;
+
+        if (def.id === "dist") {
+            const plotW = w - PAD.l - PAD.r;
+            const ticks = [0, DISTANCE_ALERT_CM, DISTANCE_CHART_MAX_CM / 2, DISTANCE_CHART_MAX_CM];
+            const distanceToY = (distance) => PAD.t + plotH * distance / DISTANCE_CHART_MAX_CM;
+
+            ctx.textAlign = "right";
+            ctx.textBaseline = "middle";
+            ticks.forEach((distance) => {
+                const y = Math.round(distanceToY(distance)) + 0.5;
+                ctx.strokeStyle = "rgba(245, 183, 43, 0.12)";
+                ctx.beginPath();
+                ctx.moveTo(PAD.l, y);
+                ctx.lineTo(w - PAD.r, y);
+                ctx.stroke();
+
+                ctx.fillStyle = "#a8987a";
+                ctx.fillText(distance + " cm", PAD.l - 8, y);
+            });
+
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(PAD.l, PAD.t, plotW, plotH);
+            ctx.clip();
+
+            chart.series.forEach((s, index) => {
+                const distance = s.currentValue;
+                if (typeof distance !== "number" || distance <= 0 || distance >= DISTANCE_CHART_MAX_CM) return;
+
+                const slotWidth = plotW / chart.series.length;
+                const barWidth = Math.min(56, slotWidth * 0.52);
+                const centerX = PAD.l + slotWidth * (index + 0.5);
+                const barHeight = plotH * (1 - distance / DISTANCE_CHART_MAX_CM);
+                const y = PAD.t + plotH - barHeight;
+                const color = distance < DISTANCE_ALERT_CM ? DISTANCE_ALERT_COLOR : s.color;
+
+                ctx.fillStyle = color;
+                ctx.shadowColor = color;
+                ctx.shadowBlur = 8;
+                ctx.fillRect(centerX - barWidth / 2, y, barWidth, barHeight);
+                ctx.shadowBlur = 0;
+            });
+
+            ctx.restore();
+
+            ctx.textAlign = "center";
+            ctx.textBaseline = "alphabetic";
+            ctx.fillStyle = "#a8987a";
+            chart.series.forEach((s, index) => {
+                const slotWidth = plotW / chart.series.length;
+                const centerX = PAD.l + slotWidth * (index + 0.5);
+                ctx.fillText(s.label, centerX, h - 6);
+            });
+            return;
+        }
 
         let dMin = Infinity;
         let dMax = -Infinity;
@@ -1093,11 +1151,16 @@ HTML = """
             if (key === "front" || key === "back") {
                 const entry = ensureAutoChart(key);
                 if (raw === null || raw === undefined || !isFinite(Number(raw)) || Number(raw) <= 0) {
+                    entry.series.currentValue = null;
+                    entry.series.labelEl.style.color = entry.series.color;
                     entry.series.labelEl.textContent = entry.series.label + " --";
                     return;
                 }
                 const num = Number(raw);
-                entry.series.points.push({ t: now, v: num });
+                entry.series.currentValue = num;
+                entry.series.labelEl.style.color = num < DISTANCE_ALERT_CM
+                    ? DISTANCE_ALERT_COLOR
+                    : entry.series.color;
                 entry.series.labelEl.textContent = entry.series.label + " " + num.toFixed(1);
                 return;
             }
