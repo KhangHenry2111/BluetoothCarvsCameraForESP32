@@ -1,277 +1,258 @@
-import csv
-import io
-import json
-import math
-import random
-from collections import Counter
+from __future__ import annotations
+
 from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
 
 
 BASE = Path(__file__).resolve().parent
 DATASET = BASE / "Dataset"
-JSON_INPUT = DATASET / "RawData.json"
-CSV_FALLBACK = DATASET / "RawData.csv"
-CLEAN_OUTPUT = DATASET / "DatasetFromMPU6050_clean.csv"
-FEATURE_OUTPUT = DATASET / "features.csv"
+SOURCE_DIR = BASE / "RawSources"
+RAW_OUTPUT = DATASET / "RawData.csv"
+PREPROCESSED_OUTPUT = DATASET / "Preprocessed.csv"
 TRAIN_OUTPUT = DATASET / "Train.csv"
 TEST_OUTPUT = DATASET / "Test.csv"
 
-IMU_COLUMNS = ("ax", "ay", "az", "gx", "gy", "gz", "pitch", "roll", "temp")
-REQUIRED_COLUMNS = {
-    "sample", "ts_ms", "t_esp_ms", "cmd", "auto", "rssi", "front_cm",
-    "rear_cm", *IMU_COLUMNS, "a_mag", "g_mag",
+SOURCE_ROLES = {
+    "Train_raw.csv": ("train", "binh_thuong"),
+    "normal_session_2.csv": ("train", "binh_thuong"),
+    "normal_session_1.csv": ("calibration", "binh_thuong"),
+    "Test_labeled.csv": ("test", None),
+    "fault_final_voltage_sag.csv": ("test", "bat_thuong"),
+    "fault_missing_front_left_wheel.csv": ("test", "bat_thuong"),
+    "normal_session_3_power_glitches.csv": ("stress", "unknown"),
+    "merged_unlabeled.csv": ("excluded", "unknown"),
 }
-VALID_COMMANDS = {"dung", "len", "xuong", "trai", "phai"}
-FEATURE_COMMANDS = {"dung", "len", "xuong"}
-ACCEL_COLUMNS = ("ax", "ay", "az")
-GYRO_COLUMNS = ("gx", "gy", "gz")
-MAX_GAP_MS = 200
-WINDOW_MS = 1000
-WINDOW_STEP_MS = 250
-MIN_SAMPLES = 20
-MIN_COVERAGE_MS = 750
-TRAIN_RATIO = 0.8
-RANDOM_SEED = 42
-
+WINDOW_SPECS = ((400, 100, 8), (500, 125, 10))
+REQUIRED_COLUMNS = {
+    "t_esp_ms", "cmd", "ax", "ay", "az", "gx", "gy", "gz",
+}
 FEATURE_COLUMNS = (
-    "a_mag_std", "a_mag_p2p", "ax_std", "ay_std", "az_std",
-    "gx_std", "gy_std", "gz_mean", "cmd",
+    "a_mag_std",
+    "a_mag_max",
+    "g_mag_mean",
+    "g_mag_std",
+    "g_mag_max",
+    "gx_maxabs",
+    "gy_maxabs",
+    "gz_maxabs",
+    "acc_dyn_rms",
+    "jerk_rms",
 )
+MOVEMENT_COMMANDS = {"len", "xuong"}
+MAX_GAP_MS = 200
 
 
-def parse_number(value):
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    return number if math.isfinite(number) else None
+def load_raw_sources() -> pd.DataFrame:
+    if not SOURCE_DIR.is_dir():
+        raise FileNotFoundError(f"Raw source directory not found: {SOURCE_DIR}")
 
-
-def format_number(value):
-    return format(value, ".8g")
-
-
-def load_clean_rows():
-    if JSON_INPUT.is_file():
-        source_path = JSON_INPUT
-        with source_path.open(encoding="utf-8-sig") as json_file:
-            payload = json.load(json_file)
-        if isinstance(payload, dict):
-            payload = next(
-                (payload[key] for key in ("records", "data", "samples") if isinstance(payload.get(key), list)),
-                None,
-            )
-        if not isinstance(payload, list) or not payload or not all(isinstance(row, dict) for row in payload):
-            raise ValueError("Raw JSON must be a non-empty list of records or contain records/data/samples")
-        columns = list(dict.fromkeys(column for row in payload for column in row))
-        source_file = io.StringIO()
-        writer = csv.DictWriter(source_file, fieldnames=columns)
-        writer.writeheader()
-        writer.writerows(payload)
-        source_file.seek(0)
-    elif CSV_FALLBACK.is_file():
-        source_path = CSV_FALLBACK
-        source_file = source_path.open(newline="", encoding="utf-8-sig")
-    else:
-        raise FileNotFoundError(f"Raw JSON or CSV dataset not found in {DATASET}")
-
-    with source_file:
-        reader = csv.DictReader(source_file)
-        if reader.fieldnames is None:
-            raise ValueError(f"Raw dataset has no columns: {source_path}")
-
-        missing = REQUIRED_COLUMNS.difference(reader.fieldnames)
+    frames: list[pd.DataFrame] = []
+    for filename, (role, default_label) in SOURCE_ROLES.items():
+        path = SOURCE_DIR / filename
+        if not path.is_file():
+            raise FileNotFoundError(f"Required raw source is missing: {path}")
+        frame = pd.read_csv(path)
+        if frame.empty:
+            raise ValueError(f"{filename} contains no rows")
+        missing = REQUIRED_COLUMNS.difference(frame.columns)
         if missing:
-            raise ValueError(f"CSV is missing required columns: {', '.join(sorted(missing))}")
-
-        columns = reader.fieldnames
-        rows = []
-        seen_samples = set()
-        rejected = Counter()
-        invalid_ranges = Counter()
-
-        for line_number, raw in enumerate(reader, start=2):
-            cmd = str(raw.get("cmd") or "").strip().lower()
-            if cmd not in VALID_COMMANDS:
-                rejected["invalid_cmd"] += 1
-                continue
-
-            numeric = {column: parse_number(raw.get(column)) for column in IMU_COLUMNS}
-            sample = parse_number(raw.get("sample"))
-            ts_ms = parse_number(raw.get("ts_ms"))
-            t_esp_ms = parse_number(raw.get("t_esp_ms"))
-            auto = parse_number(raw.get("auto"))
-            if (
-                sample is None or ts_ms is None or t_esp_ms is None or
-                auto not in (0, 1) or any(value is None for value in numeric.values())
-            ):
-                rejected["invalid_required_value"] += 1
-                continue
-            if not sample.is_integer() or not ts_ms.is_integer() or not t_esp_ms.is_integer():
-                rejected["invalid_integer_field"] += 1
-                continue
-
-            sample_id = int(sample)
-            if sample_id in seen_samples:
-                rejected["duplicate_sample"] += 1
-                continue
-            seen_samples.add(sample_id)
-
-            if sample_id <= 0 or ts_ms <= 0 or t_esp_ms < 0:
-                rejected["invalid_timestamp_or_sample"] += 1
-                continue
-            if any(abs(numeric[column]) > 4 for column in ACCEL_COLUMNS):
-                rejected["accelerometer_out_of_range"] += 1
-                continue
-            if any(abs(numeric[column]) > 500 for column in GYRO_COLUMNS):
-                rejected["gyroscope_out_of_range"] += 1
-                continue
-
-            clean = dict(raw)
-            clean.update({
-                "sample": str(sample_id),
-                "ts_ms": str(int(ts_ms)),
-                "t_esp_ms": str(int(t_esp_ms)),
-                "cmd": cmd,
-                "auto": str(int(auto)),
-            })
-            clean.update({column: format_number(value) for column, value in numeric.items()})
-
-            for column in ("rssi", "front_cm", "rear_cm"):
-                value = parse_number(raw.get(column))
-                if value is None:
-                    clean[column] = ""
-                    if str(raw.get(column) or "").strip():
-                        invalid_ranges[f"{column}_invalid"] += 1
-                elif column == "rssi" and not -100 <= value <= 0:
-                    clean[column] = ""
-                    invalid_ranges[f"{column}_out_of_range"] += 1
-                elif column in ("front_cm", "rear_cm") and not 2 <= value <= 200:
-                    clean[column] = ""
-                    invalid_ranges[f"{column}_out_of_range"] += 1
-                else:
-                    clean[column] = format_number(value)
-
-            clean["a_mag"] = format_number(math.sqrt(sum(numeric[key] ** 2 for key in ACCEL_COLUMNS)))
-            clean["g_mag"] = format_number(math.sqrt(sum(numeric[key] ** 2 for key in GYRO_COLUMNS)))
-            rows.append((line_number, clean))
-
-    return source_path, columns, rows, rejected, invalid_ranges
-
-
-def segment_rows(rows):
-    segments = []
-    current = []
-    previous = None
-
-    for _, row in rows:
-        t_esp_ms = int(row["t_esp_ms"])
-        gap = t_esp_ms - int(previous["t_esp_ms"]) if previous else None
-        starts_segment = (
-            previous is None or row["cmd"] != previous["cmd"] or
-            gap <= 0 or gap > MAX_GAP_MS
-        )
-        if starts_segment and current:
-            segments.append(current)
-            current = []
-        current.append(row)
-        previous = row
-
-    if current:
-        segments.append(current)
-    return segments
-
-
-def sample_std(values):
-    if len(values) < 2:
-        return 0.0
-    mean = sum(values) / len(values)
-    return math.sqrt(sum((value - mean) ** 2 for value in values) / (len(values) - 1))
-
-
-def make_features(segments):
-    features = []
-    for segment in segments:
-        command = segment[0]["cmd"]
-        if command not in FEATURE_COMMANDS:
-            continue
-
-        first_ms = int(segment[0]["t_esp_ms"])
-        last_ms = int(segment[-1]["t_esp_ms"])
-        window_start = first_ms
-        while window_start + WINDOW_MS <= last_ms:
-            window_end = window_start + WINDOW_MS
-            window = [
-                row for row in segment
-                if window_start <= int(row["t_esp_ms"]) < window_end
-            ]
-            coverage = (
-                int(window[-1]["t_esp_ms"]) - int(window[0]["t_esp_ms"])
-                if len(window) >= 2 else 0
+            raise ValueError(
+                f"{filename} is missing columns: {', '.join(sorted(missing))}"
             )
-            if len(window) >= MIN_SAMPLES and coverage >= MIN_COVERAGE_MS:
-                values = {
-                    column: [float(row[column]) for row in window]
-                    for column in ("a_mag", "ax", "ay", "az", "gx", "gy", "gz")
-                }
-                features.append({
-                    "a_mag_std": sample_std(values["a_mag"]),
-                    "a_mag_p2p": max(values["a_mag"]) - min(values["a_mag"]),
-                    "ax_std": sample_std(values["ax"]),
-                    "ay_std": sample_std(values["ay"]),
-                    "az_std": sample_std(values["az"]),
-                    "gx_std": sample_std(values["gx"]),
-                    "gy_std": sample_std(values["gy"]),
-                    "gz_mean": sum(values["gz"]) / len(values["gz"]),
-                    "cmd": command,
-                })
-            window_start += WINDOW_STEP_MS
-    return features
+
+        frame = frame.copy()
+        frame["dataset_file"] = filename
+        if "source_file" not in frame.columns:
+            frame["source_file"] = filename
+        else:
+            frame["source_file"] = frame["source_file"].fillna(filename).astype(str)
+        frame["role"] = role
+        if default_label is not None:
+            frame["label"] = default_label
+        elif "label" not in frame.columns:
+            raise ValueError(f"{filename} must contain a label column")
+        else:
+            frame["label"] = (
+                frame["label"].astype(str).str.strip().str.lower()
+            )
+
+        labels = frame["label"]
+        allowed = {"binh_thuong", "bat_thuong", "unknown"}
+        invalid = set(labels.dropna().unique()) - allowed
+        if invalid or labels.isna().any():
+            raise ValueError(
+                f"{filename} has invalid or missing labels: {sorted(invalid)}"
+            )
+        frames.append(frame)
+
+    raw = pd.concat(frames, ignore_index=True, sort=False)
+    if raw.empty:
+        raise ValueError("No raw rows were loaded")
+    return raw
 
 
-def write_csv(path, columns, rows):
-    with path.open("w", newline="", encoding="utf-8") as output:
-        writer = csv.DictWriter(output, fieldnames=columns, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
+def preprocess_rows(raw: pd.DataFrame) -> pd.DataFrame:
+    frame = raw.copy()
+    frame["cmd"] = frame["cmd"].astype(str).str.strip().str.lower()
+    numeric = ["t_esp_ms", "ax", "ay", "az", "gx", "gy", "gz"]
+    for column in numeric:
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+
+    frame = frame.dropna(subset=numeric + ["cmd", "dataset_file", "source_file"])
+    frame = frame[frame["cmd"].ne("")].copy()
+    if frame.empty:
+        raise ValueError("No valid IMU samples remain after preprocessing")
+    if not np.isfinite(frame[numeric].to_numpy(dtype=float)).all():
+        raise ValueError("Preprocessed IMU measurements contain non-finite values")
+
+    accel = frame[["ax", "ay", "az"]].to_numpy(dtype=float)
+    gyro = frame[["gx", "gy", "gz"]].to_numpy(dtype=float)
+    frame["a_mag"] = np.linalg.norm(accel, axis=1)
+    frame["g_mag"] = np.linalg.norm(gyro, axis=1)
+    return frame.reset_index(drop=True)
 
 
-def main():
-    source_path, columns, located_rows, rejected, invalid_ranges = load_clean_rows()
-    rows = [row for _, row in located_rows]
-    segments = segment_rows(located_rows)
-    features = make_features(segments)
+def _label_for_window(window: pd.DataFrame) -> str:
+    values = window["label"].dropna().astype(str).str.strip().str.lower()
+    if values.empty:
+        return "unknown"
+    return str(values.mode().iloc[0])
 
-    if len(segments) < 2:
-        raise ValueError("At least two independent segments are required to create train/test sets")
-    segment_order = list(range(len(segments)))
-    random.Random(RANDOM_SEED).shuffle(segment_order)
-    split_index = max(1, min(len(segments) - 1, int(len(segments) * TRAIN_RATIO)))
-    train_segment_ids = set(segment_order[:split_index])
-    train_rows = [row for index, segment in enumerate(segments) if index in train_segment_ids for row in segment]
-    test_rows = [row for index, segment in enumerate(segments) if index not in train_segment_ids for row in segment]
 
-    write_csv(CLEAN_OUTPUT, columns, rows)
-    write_csv(FEATURE_OUTPUT, FEATURE_COLUMNS, features)
-    write_csv(TRAIN_OUTPUT, columns, train_rows)
-    if source_path == JSON_INPUT or not TEST_OUTPUT.exists():
-        write_csv(TEST_OUTPUT, columns, test_rows)
-    else:
-        print(f"Preserved existing test set (CSV fallback has no labels): {TEST_OUTPUT}")
+def extract_engineered_windows(
+    frame: pd.DataFrame,
+    window_ms: int,
+    step_ms: int,
+    min_samples: int,
+) -> pd.DataFrame:
+    missing = REQUIRED_COLUMNS.union(
+        {"dataset_file", "source_file", "role", "label"}
+    ).difference(frame.columns)
+    if missing:
+        raise ValueError(
+            "Preprocessed samples are missing columns: "
+            + ", ".join(sorted(missing))
+        )
 
-    print(f"Raw input: {source_path}")
-    print(f"Raw rows: {len(located_rows) + sum(rejected.values())}")
-    print(f"Clean rows: {len(rows)}; rejected rows: {sum(rejected.values())}")
-    for reason, count in sorted(rejected.items()):
-        print(f"  rejected {reason}: {count}")
-    for reason, count in sorted(invalid_ranges.items()):
-        print(f"  blanked {reason}: {count}")
-    print(f"Segments: {len(segments)} (command changes or gaps > {MAX_GAP_MS} ms)")
-    print(f"Feature windows: {len(features)}; commands: {dict(Counter(row['cmd'] for row in features))}")
-    print(f"Clean dataset: {CLEAN_OUTPUT}")
-    print(f"Feature dataset: {FEATURE_OUTPUT}")
-    print(f"Train: {len(train_rows)} rows across {split_index} segments -> {TRAIN_OUTPUT}")
-    print(f"Test: {len(test_rows)} rows across {len(segments) - split_index} segments -> {TEST_OUTPUT}")
+    rows: list[dict[str, Any]] = []
+    group_columns = ["dataset_file", "source_file"]
+    for (dataset_file, source_file), source in frame.groupby(
+        group_columns, sort=False, dropna=False
+    ):
+        source = source.reset_index(drop=True)
+        delta = source["t_esp_ms"].diff()
+        breaks = (
+            source["cmd"].ne(source["cmd"].shift())
+            | delta.le(0)
+            | delta.gt(MAX_GAP_MS)
+        )
+        source["segment_number"] = breaks.cumsum()
+
+        for segment_number, segment in source.groupby("segment_number", sort=True):
+            command = str(segment["cmd"].iloc[0])
+            if command not in MOVEMENT_COMMANDS:
+                continue
+            times = segment["t_esp_ms"].to_numpy(dtype=float)
+            relative = times - times[0]
+            final_offset = int(relative.max()) - window_ms
+            for offset in range(0, final_offset + 1, step_ms):
+                mask = (relative >= offset) & (relative < offset + window_ms)
+                window = segment.loc[mask]
+                if len(window) < min_samples:
+                    continue
+                accel = window[["ax", "ay", "az"]].to_numpy(dtype=float)
+                gyro = window[["gx", "gy", "gz"]].to_numpy(dtype=float)
+                timestamps = window["t_esp_ms"].to_numpy(dtype=float)
+                dt = np.diff(timestamps) / 1000.0
+                if len(dt) == 0 or np.any(dt <= 0):
+                    continue
+                jerk = np.diff(accel, axis=0) / dt[:, None]
+                accel_magnitude = np.linalg.norm(accel, axis=1)
+                gyro_magnitude = np.linalg.norm(gyro, axis=1)
+                segment_id = (
+                    f"{dataset_file}:{source_file}:{int(segment_number):04d}"
+                )
+                rows.append(
+                    {
+                        "dataset_file": str(dataset_file),
+                        "source_file": str(source_file),
+                        "role": str(window["role"].iloc[0]),
+                        "segment": segment_id,
+                        "label": _label_for_window(window),
+                        "cmd": command,
+                        "window_ms": window_ms,
+                        "step_ms": step_ms,
+                        "min_samples": min_samples,
+                        "t_start_ms": int(window["t_esp_ms"].iloc[0]),
+                        "t_end_ms": int(window["t_esp_ms"].iloc[-1]),
+                        "samples": int(len(window)),
+                        "a_mag_std": float(np.std(accel_magnitude, ddof=1)),
+                        "a_mag_max": float(np.max(accel_magnitude)),
+                        "g_mag_mean": float(np.mean(gyro_magnitude)),
+                        "g_mag_std": float(np.std(gyro_magnitude, ddof=1)),
+                        "g_mag_max": float(np.max(gyro_magnitude)),
+                        "gx_maxabs": float(np.max(np.abs(gyro[:, 0]))),
+                        "gy_maxabs": float(np.max(np.abs(gyro[:, 1]))),
+                        "gz_maxabs": float(np.max(np.abs(gyro[:, 2]))),
+                        "acc_dyn_rms": float(
+                            np.sqrt(
+                                np.mean(
+                                    np.sum(
+                                        (accel - np.mean(accel, axis=0)) ** 2,
+                                        axis=1,
+                                    )
+                                )
+                            )
+                        ),
+                        "jerk_rms": float(np.sqrt(np.mean(np.sum(jerk**2, axis=1)))),
+                    }
+                )
+    return pd.DataFrame(rows)
+
+
+def main() -> None:
+    raw = load_raw_sources()
+    preprocessed = preprocess_rows(raw)
+    feature_frames = [
+        extract_engineered_windows(preprocessed, *spec)
+        for spec in WINDOW_SPECS
+    ]
+    features = pd.concat(feature_frames, ignore_index=True)
+    if features.empty:
+        raise ValueError("No eligible movement windows were generated")
+
+    train = features[features["role"].eq("train")].copy()
+    test = features[features["role"].eq("test")].copy()
+    if train.empty or test.empty:
+        raise ValueError("Processed train and test splits must both contain windows")
+    if not train["label"].eq("binh_thuong").all():
+        raise ValueError("Training data must contain only known-normal windows")
+    if not {"binh_thuong", "bat_thuong"}.issubset(set(test["label"])):
+        raise ValueError("Test data must contain normal and anomaly windows")
+
+    RAW_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+    raw.to_csv(RAW_OUTPUT, index=False)
+    features.to_csv(PREPROCESSED_OUTPUT, index=False)
+    train.to_csv(TRAIN_OUTPUT, index=False)
+    test.to_csv(TEST_OUTPUT, index=False)
+
+    print(f"Raw samples: {len(raw)} -> {RAW_OUTPUT}")
+    print(
+        f"Preprocessed feature windows: {len(features)} -> {PREPROCESSED_OUTPUT}"
+    )
+    print(
+        f"Train feature windows: {len(train)} "
+        f"({train['window_ms'].value_counts().sort_index().to_dict()}) -> {TRAIN_OUTPUT}"
+    )
+    print(
+        f"Test feature windows: {len(test)} "
+        f"({test['window_ms'].value_counts().sort_index().to_dict()}) -> {TEST_OUTPUT}"
+    )
+    print(f"Calibration windows: {int(features['role'].eq('calibration').sum())}")
+    print(f"Excluded/stress windows: {int(features['role'].isin(['excluded', 'stress']).sum())}")
 
 
 if __name__ == "__main__":

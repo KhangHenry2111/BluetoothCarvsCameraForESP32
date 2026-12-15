@@ -41,8 +41,73 @@ def reset_ml_stream():
     ml_window_samples = []
 
 
+def ml_sample_std(values):
+    if len(values) < 2:
+        return 0.0
+    mean = sum(values) / len(values)
+    return math.sqrt(
+        sum((value - mean) ** 2 for value in values) / (len(values) - 1)
+    )
+
+
+def extract_ml_features(window):
+    accel = [
+        [sample[key] for key in ("ax", "ay", "az")]
+        for sample in window
+    ]
+    gyro = [
+        [sample[key] for key in ("gx", "gy", "gz")]
+        for sample in window
+    ]
+    accel_magnitudes = [
+        math.sqrt(sum(value**2 for value in row))
+        for row in accel
+    ]
+    gyro_magnitudes = [
+        math.sqrt(sum(value**2 for value in row))
+        for row in gyro
+    ]
+    means = [
+        sum(row[axis] for row in accel) / len(accel)
+        for axis in range(3)
+    ]
+    dynamic_accel = [
+        sum((row[axis] - means[axis]) ** 2 for axis in range(3))
+        for row in accel
+    ]
+    delta_seconds = [
+        (window[index + 1]["t"] - window[index]["t"]) / 1000.0
+        for index in range(len(window) - 1)
+    ]
+    if not delta_seconds or any(delta <= 0 for delta in delta_seconds):
+        raise ValueError("Cửa sổ IMU có timestamp không tăng")
+    jerk_squared = []
+    for index, delta in enumerate(delta_seconds):
+        jerk_squared.append(
+            sum(
+                ((accel[index + 1][axis] - accel[index][axis]) / delta) ** 2
+                for axis in range(3)
+            )
+        )
+
+    return {
+        "a_mag_std": ml_sample_std(accel_magnitudes),
+        "a_mag_max": max(accel_magnitudes),
+        "g_mag_mean": sum(gyro_magnitudes) / len(gyro_magnitudes),
+        "g_mag_std": ml_sample_std(gyro_magnitudes),
+        "g_mag_max": max(gyro_magnitudes),
+        "gx_maxabs": max(abs(row[0]) for row in gyro),
+        "gy_maxabs": max(abs(row[1]) for row in gyro),
+        "gz_maxabs": max(abs(row[2]) for row in gyro),
+        "acc_dyn_rms": math.sqrt(sum(dynamic_accel) / len(dynamic_accel)),
+        "jerk_rms": math.sqrt(sum(jerk_squared) / len(jerk_squared)),
+    }
+
+
 def load_ml_model():
     global ml_model, ml_gyro_bias, ml_dataframe, ml_status
+    global ML_FEATURES, ML_WINDOW_MS, ML_WINDOW_STEP_MS, ML_MIN_SAMPLES
+    global ML_SETTLE_MS, ml_threshold
     try:
         import joblib
         import pandas
@@ -67,13 +132,35 @@ def load_ml_model():
         return
 
     bundle = joblib.load(ML_MODEL_PATH)
-    if bundle.get("features") != ML_FEATURES:
+    expected_features = [
+        "a_mag_std",
+        "a_mag_max",
+        "g_mag_mean",
+        "g_mag_std",
+        "g_mag_max",
+        "gx_maxabs",
+        "gy_maxabs",
+        "gz_maxabs",
+        "acc_dyn_rms",
+        "jerk_rms",
+    ]
+    if bundle.get("features") != expected_features:
         raise ValueError(
-            f"Model feature schema mismatch: expected {ML_FEATURES}, "
+            f"Model feature schema mismatch: expected {expected_features}, "
             f"received {bundle.get('features')}"
         )
+    try:
+        ML_FEATURES = list(bundle["features"])
+        ML_WINDOW_MS = int(bundle["window_ms"])
+        ML_WINDOW_STEP_MS = int(bundle["window_step_ms"])
+        ML_MIN_SAMPLES = int(bundle["minimum_samples"])
+        ML_SETTLE_MS = int(bundle.get("settle_ms", 0))
+        ml_threshold = float(bundle["threshold"])
+    except (KeyError, TypeError, ValueError) as e:
+        raise ValueError(f"V2 model bundle has invalid metadata: {e}") from e
+    if ML_WINDOW_MS != 400 or ML_WINDOW_STEP_MS != 100 or ML_MIN_SAMPLES != 8:
+        raise ValueError("Isolation Forest V2 must use 400 ms windows, 100 ms stride, 8 samples")
     ml_model = bundle["model"]
-    ml_gyro_bias = float(bundle["gyro_bias"])
     ml_dataframe = pandas.DataFrame
     ml_status = {
         "text": "ML: SẴN SÀNG",
@@ -81,7 +168,16 @@ def load_ml_model():
         "detail": "Chờ xe chạy tiến/lùi để phân tích",
         "score": None,
     }
-    log("ML MODEL LOADED:", ML_MODEL_PATH, "| BIAS:", ml_gyro_bias)
+    log(
+        "ML MODEL LOADED:",
+        ML_MODEL_PATH,
+        "| WINDOW:",
+        ML_WINDOW_MS,
+        "| FEATURES:",
+        len(ML_FEATURES),
+        "| THRESHOLD:",
+        ml_threshold,
+    )
 
 
 async def publish_ml_status(text, level, detail, score=None):
@@ -127,19 +223,20 @@ async def process_ml_packet(packet):
             ml_segment_cmd = command
             ml_segment_start_ms = sample_ms
             ml_last_sample_ms = sample_ms
-            if command in ("len", "xuong"):
-                await publish_ml_status(
-                    "ML: ĐANG ỔN ĐỊNH", "warn",
-                    "Bỏ qua 300 ms đầu sau khi đổi lệnh",
-                )
-            else:
+            if command not in ("len", "xuong"):
                 await publish_ml_status(
                     "ML: CHỜ XE CHẠY", "warn",
                     "Mô hình phân tích khi xe tiến hoặc lùi",
                 )
-            continue
-
-        ml_last_sample_ms = sample_ms
+                continue
+            if ML_SETTLE_MS > 0:
+                await publish_ml_status(
+                    "ML: ĐANG ỔN ĐỊNH", "warn",
+                    f"Bỏ qua {ML_SETTLE_MS} ms đầu sau khi đổi lệnh",
+                )
+                continue
+        else:
+            ml_last_sample_ms = sample_ms
         if command not in ("len", "xuong"):
             await publish_ml_status(
                 "ML: CHỜ XE CHẠY", "warn",
@@ -165,8 +262,8 @@ async def process_ml_packet(packet):
         ml_window_samples.append(axes)
 
         while (
-            ml_window_start_ms is not None and
-            sample_ms - ml_window_start_ms > ML_WINDOW_MS - 300
+            ml_window_start_ms is not None
+            and sample_ms >= ml_window_start_ms + ML_WINDOW_MS
         ):
             window_end = ml_window_start_ms + ML_WINDOW_MS
             window = [
@@ -174,23 +271,10 @@ async def process_ml_packet(packet):
                 if ml_window_start_ms <= row["t"] < window_end
             ]
             if len(window) >= ML_MIN_SAMPLES:
-                def sample_std(values):
-                    mean = sum(values) / len(values)
-                    return math.sqrt(
-                        sum((value - mean) ** 2 for value in values) / (len(values) - 1)
-                    )
-
-                features = {
-                    "a_mag_std": sample_std([row["a_mag"] for row in window]),
-                    "ax_std": sample_std([row["ax"] for row in window]),
-                    "ay_std": sample_std([row["ay"] for row in window]),
-                    "gx_std": sample_std([row["gx"] for row in window]),
-                    "gy_std": sample_std([row["gy"] for row in window]),
-                    "gz_mean": sum(row["gz"] - ml_gyro_bias for row in window) / len(window),
-                }
+                features = extract_ml_features(window)
                 frame = ml_dataframe([features], columns=ML_FEATURES)
                 anomaly_score = float(-ml_model.score_samples(frame)[0])
-                threshold = float(-ml_model.offset_)
+                threshold = ml_threshold
                 is_anomaly = anomaly_score > threshold
                 if is_anomaly:
                     await publish_ml_status(
@@ -245,7 +329,7 @@ def evaluate_recording_csv(csv_path):
             gap = sample["t"] - previous_ms if previous_ms is not None else None
             starts_segment = (
                 previous_ms is None or sample["cmd"] != previous_cmd or
-                gap <= 0 or gap > ML_EVALUATION_MAX_GAP_MS
+                gap <= 0 or gap > ML_MAX_GAP_MS
             )
             if starts_segment and current_segment:
                 segments.append(current_segment)
@@ -266,7 +350,7 @@ def evaluate_recording_csv(csv_path):
         segment_start_ms = segment[0]["t"]
         settled = [
             sample for sample in segment
-            if sample["t"] - segment_start_ms >= ML_EVALUATION_SETTLE_MS
+            if sample["t"] - segment_start_ms >= ML_SETTLE_MS
         ]
         if not settled:
             continue
@@ -274,50 +358,37 @@ def evaluate_recording_csv(csv_path):
         first_sample_ms = settled[0]["t"]
         relative_end_ms = settled[-1]["t"] - first_sample_ms
         for offset_ms in range(
-            0, int(relative_end_ms) - 700, ML_EVALUATION_WINDOW_STEP_MS
+            0,
+            int(relative_end_ms) - ML_WINDOW_MS + 1,
+            ML_WINDOW_STEP_MS,
         ):
             window_start_ms = first_sample_ms + offset_ms
-            window_end_ms = window_start_ms + ML_EVALUATION_WINDOW_MS
+            window_end_ms = window_start_ms + ML_WINDOW_MS
             window = [
                 sample for sample in settled
                 if window_start_ms <= sample["t"] < window_end_ms
             ]
-            if len(window) < ML_EVALUATION_MIN_SAMPLES:
+            if len(window) < ML_MIN_SAMPLES:
                 continue
 
-            acc_magnitudes = [
-                math.sqrt(sample["ax"] ** 2 + sample["ay"] ** 2 + sample["az"] ** 2)
-                for sample in window
-            ]
-
-            def sample_std(values):
-                mean = sum(values) / len(values)
-                return math.sqrt(
-                    sum((value - mean) ** 2 for value in values) / (len(values) - 1)
-                )
-
-            prediction_rows.append({
+            row = {
                 "segment": segment_id,
                 "cmd": command,
                 "t_start_ms": window[0]["t"],
                 "t_end_ms": window[-1]["t"],
                 "samples": len(window),
-                "a_mag_std": sample_std(acc_magnitudes),
-                "ax_std": sample_std([sample["ax"] for sample in window]),
-                "ay_std": sample_std([sample["ay"] for sample in window]),
-                "gx_std": sample_std([sample["gx"] for sample in window]),
-                "gy_std": sample_std([sample["gy"] for sample in window]),
-                "gz_mean": sum(sample["gz"] - ml_gyro_bias for sample in window) / len(window),
-            })
+            }
+            row.update(extract_ml_features(window))
+            prediction_rows.append(row)
 
     if not prediction_rows:
         raise ValueError("CSV chưa có đủ mẫu tiến/lùi để tạo cửa sổ đánh giá")
 
     frame = ml_dataframe(
-        [{key: row[key] for key in ML_EVALUATION_FEATURES} for row in prediction_rows],
-        columns=ML_EVALUATION_FEATURES,
+        [{key: row[key] for key in ML_FEATURES} for row in prediction_rows],
+        columns=ML_FEATURES,
     )
-    threshold = float(-ml_model.offset_)
+    threshold = ml_threshold
     scores = -ml_model.score_samples(frame)
     for row, score in zip(prediction_rows, scores):
         row["anomaly_score"] = float(score)
@@ -346,8 +417,8 @@ def evaluate_recording_csv(csv_path):
 # CONFIGURATION
 # ==========================================
 
-ESP_URL = "ws://192.168.4.1:80/ws"
-ESP_SENSOR_HTTP_URL = "http://192.168.4.1/sensor"
+ESP_URL = "ws://192.168.4.12:80/ws"
+ESP_SENSOR_HTTP_URL = "http://192.168.4.12/sensor"
 
 # Địa chỉ camera ESP32-S3-CAM (IP tĩnh .10 - Wi-Fi AP ESP32-CAR)
 CAMERA_URL = "ws://192.168.4.10/ws"
@@ -360,21 +431,27 @@ OFFLINE_SAVE_DIR = os.path.join(BASE_DIR, "offline_captures")
 UI_HOST = "127.0.0.1"
 UI_PORT = 8000
 ML_MODEL_PATH = os.path.abspath(os.path.join(
-    BASE_DIR, "..", "MachineLearning", "Dataset", "isolation_forest.joblib"
+    BASE_DIR, "..", "MachineLearning", "Models", "isolation_forest_v2.joblib"
 ))
-ML_FEATURES = ["a_mag_std", "ax_std", "ay_std", "gx_std", "gy_std", "gz_mean"]
-ML_WINDOW_MS = 1000
-ML_WINDOW_STEP_MS = 250
-ML_MIN_SAMPLES = 15
-ML_SETTLE_MS = 300
+ML_FEATURES = [
+    "a_mag_std",
+    "a_mag_max",
+    "g_mag_mean",
+    "g_mag_std",
+    "g_mag_max",
+    "gx_maxabs",
+    "gy_maxabs",
+    "gz_maxabs",
+    "acc_dyn_rms",
+    "jerk_rms",
+]
+ML_WINDOW_MS = 400
+ML_WINDOW_STEP_MS = 100
+ML_MIN_SAMPLES = 8
+ML_SETTLE_MS = 0
 ML_MAX_GAP_MS = 200
 RECORD_LOG_DIR = os.path.join(BASE_DIR, "logs")
-ML_EVALUATION_FEATURES = ["a_mag_std", "ax_std", "ay_std", "gx_std", "gy_std", "gz_mean"]
-ML_EVALUATION_MAX_GAP_MS = 200
-ML_EVALUATION_SETTLE_MS = 300
-ML_EVALUATION_WINDOW_MS = 1000
-ML_EVALUATION_WINDOW_STEP_MS = 250
-ML_EVALUATION_MIN_SAMPLES = 15
+ml_threshold = None
 
 ESP_HEARTBEAT = 15
 ESP_MAX_MSG_SIZE = 64 * 1024

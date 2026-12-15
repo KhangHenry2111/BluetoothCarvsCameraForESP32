@@ -1,0 +1,62 @@
+{
+  "models": {
+    "isolation_forest_v1": {
+      "artifact": "D:\\IOT\\BluetoothCarvsCameraForESP32\\MachineLearning\\Models\\isolation_forest_v1.joblib",
+      "features": [
+        "g_mag_std",
+        "gx_maxabs",
+        "gy_maxabs"
+      ],
+      "window_ms": 500,
+      "threshold": 0.6161037816100033,
+      "threshold_quantile": 0.99
+    },
+    "isolation_forest_v2": {
+      "artifact": "D:\\IOT\\BluetoothCarvsCameraForESP32\\MachineLearning\\Models\\isolation_forest_v2.joblib",
+      "features": [
+        "a_mag_std",
+        "a_mag_max",
+        "g_mag_mean",
+        "g_mag_std",
+        "g_mag_max",
+        "gx_maxabs",
+        "gy_maxabs",
+        "gz_maxabs",
+        "acc_dyn_rms",
+        "jerk_rms"
+      ],
+      "window_ms": 400,
+      "threshold": 0.5410884623481409,
+      "threshold_quantile": 0.95
+    },
+    "robust_zscore": {
+      "artifact": "D:\\IOT\\BluetoothCarvsCameraForESP32\\MachineLearning\\Models\\robust_zscore.joblib",
+      "features": [
+        "g_mag_std"
+      ],
+      "window_ms": 500,
+      "threshold": 1.7814388263254606,
+      "threshold_quantile": 0.99
+    }
+  },
+  "version_order_basis": "V1 is the lower-F1 Isolation Forest and V2 is the higher-F1 Isolation Forest on this run's combined window-level test metrics.",
+  "training_sources": [
+    "Train_raw.csv",
+    "normal_session_2.csv"
+  ],
+  "calibration_sources": [
+    "normal_session_1.csv"
+  ],
+  "test_sources": [
+    "Test_labeled.csv",
+    "fault_final_voltage_sag.csv",
+    "fault_missing_front_left_wheel.csv"
+  ],
+  "test_windows_by_label": {
+    "bat_thuong": 269,
+    "binh_thuong": 105
+  },
+  "metrics_csv": "D:\\IOT\\BluetoothCarvsCameraForESP32\\MachineLearning\\Results\\model_metrics.csv",
+  "predictions_csv": "D:\\IOT\\BluetoothCarvsCameraForESP32\\MachineLearning\\Results\\model_predictions.csv",
+  "warning": "Voltage-sag candidate settings were selected using the available fault recording. Metrics on that recording are exploratory, not an unbiased independent test."
+}

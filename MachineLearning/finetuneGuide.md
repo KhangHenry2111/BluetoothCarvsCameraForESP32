@@ -1,21 +1,30 @@
-# Pipeline huấn luyện và đánh giá IMU
+# Hướng dẫn pipeline MachineLearning
 
-## Luồng xử lý
+Tài liệu này mô tả pipeline anomaly detection hiện tại trong thư mục
+`MachineLearning`: từ các CSV nguồn, tiền xử lý và trích đặc trưng, huấn luyện
+Isolation Forest, so sánh với robust Z-score, đến chấm log mới.
 
-```text
-Dataset/RawData.json (ưu tiên) hoặc Dataset/RawData.csv (fallback)
-    -> DataPreproccessing.py
-       -> Dataset/Train.csv
-       -> Dataset/Test.csv
-    -> DataQualityCheck.py (kiểm tra riêng train và test)
-    -> FineTune.py (chọn cấu hình/fit bằng train, đánh giá bằng test)
-       -> Dataset/isolation_forest.joblib
-       -> Dataset/test_evaluation.csv
-    -> PlotModelEvaluation.py
-       -> Dataset/test_evaluation.png
+## 1. Chạy toàn bộ pipeline
+
+Mở PowerShell tại thư mục `MachineLearning`:
+
+```powershell
+cd D:\IOT\BluetoothCarvsCameraForESP32\MachineLearning
+python .\run_pipeline.py
 ```
 
-Chạy các lệnh từ thư mục `MachineLearning` theo thứ tự:
+`run_pipeline.py` thực thi lần lượt các bước dưới đây và dừng ngay nếu có bước
+nào lỗi:
+
+1. `DataPreproccessing.py` — đọc CSV nguồn, gắn nhãn/vai trò, tính đặc trưng,
+   tạo train/test.
+2. `DataQualityCheck.py` — kiểm tra schema, nhãn, giá trị thiếu và giá trị
+   đặc trưng không hợp lệ.
+3. `FineTune.py` — fit các model, hiệu chỉnh ngưỡng trên dữ liệu normal riêng,
+   đánh giá trên test.
+4. `PlotModelEvaluation.py` — tạo biểu đồ so sánh và confusion matrix.
+
+Có thể chạy từng bước thủ công theo đúng thứ tự:
 
 ```powershell
 python .\DataPreproccessing.py
@@ -24,44 +33,115 @@ python .\FineTune.py
 python .\PlotModelEvaluation.py
 ```
 
-## Raw input và preprocessing
+Cần cài `pandas`, `numpy`, `scikit-learn`, `joblib`, `matplotlib` trong Python
+environment đang dùng.
 
-Mặc định preprocessing tìm `Dataset/RawData.json`. JSON được hỗ trợ ở một trong hai dạng:
+## 2. Dữ liệu đầu vào và cách chia tập
 
-```json
-[{"sample": 1, "ts_ms": 1000, "t_esp_ms": 20, "cmd": "dung"}]
-```
+Các bản sao đầu vào nằm trong `RawSources`. Pipeline chỉ đọc thư mục này và
+không sửa các file nguồn.
 
-Hoặc object có danh sách record trong khóa `records`, `data` hay `samples`. Mỗi record vẫn cần đủ các trường IMU như schema trong `RawData.csv`, gồm `sample`, `ts_ms`, `t_esp_ms`, `cmd`, `auto`, các trục IMU, `pitch`, `roll`, `temp`, `a_mag` và `g_mag`. Nếu không có `RawData.json`, script dùng `Dataset/RawData.csv` để tương thích dữ liệu hiện có.
+| CSV nguồn | Vai trò | Nhãn |
+|---|---|---|
+| `Train_raw.csv` | Huấn luyện | `binh_thuong` |
+| `normal_session_2.csv` | Huấn luyện | `binh_thuong` |
+| `normal_session_1.csv` | Hiệu chỉnh ngưỡng | `binh_thuong` |
+| `Test_labeled.csv` | Đánh giá | Nhãn có sẵn trong file |
+| `fault_final_voltage_sag.csv` | Đánh giá lỗi sụt áp | `bat_thuong` |
+| `fault_missing_front_left_wheel.csv` | Đánh giá lỗi thiếu bánh | `bat_thuong` |
+| `normal_session_3_power_glitches.csv` | Stress/exploration; không fit model | `unknown` |
+| `merged_unlabeled.csv` | Loại khỏi train/test vì chưa xác minh nhãn | `unknown` |
 
-Preprocessing kiểm tra giá trị, loại record không hợp lệ, tính lại `a_mag`/`g_mag`, sau đó chia theo segment. Segment mới bắt đầu khi lệnh đổi, timestamp không tăng hoặc khoảng lấy mẫu vượt 200 ms. Các segment được xáo trộn có seed cố định rồi chia 80/20; mọi record trong cùng segment luôn ở cùng một tập. Output `Train.csv` và `Test.csv` chứa các record cảm biến đã làm sạch, không phải feature windows. Các trường bổ sung như `label` được giữ lại nếu có trong raw input.
+`Train.csv` chỉ lấy cửa sổ chuyển động đã gán nhãn normal từ hai nguồn train.
+`normal_session_1.csv` chỉ dùng hiệu chỉnh ngưỡng; không đưa vào train hoặc
+test. `Test.csv` chứa các cửa sổ đã gán nhãn từ `Test_labeled.csv`, bản ghi sụt
+áp và bản ghi thiếu bánh. Các mẫu từ stress/unlabeled vẫn được lưu trong
+`Preprocessed.csv` để truy nguyên nhưng không tham gia huấn luyện hay metric
+test.
 
-Trong workspace hiện tại chưa có `RawData.json`; do đó chạy ngay sẽ dùng `RawData.csv`. Nếu muốn pipeline chạy từ JSON, đặt file ở `MachineLearning/Dataset/RawData.json` theo schema trên. Khi preprocessing chạy thành công, hai file `Train.csv` và `Test.csv` sẽ được tạo/cập nhật từ raw input.
+## 3. Các file dữ liệu được tạo
 
-## Quality check
+Chạy `DataPreproccessing.py` sẽ tạo bốn CSV trong `Dataset`:
 
-`DataQualityCheck.py` đọc lần lượt `Dataset/Train.csv` và `Dataset/Test.csv`. Báo cáo kích thước, giá trị thiếu, trùng lặp, phân bố lệnh/nhãn, thống kê cảm biến theo lệnh, khoảng lấy mẫu, timestamp reset, dữ liệu cảm biến đứng, mẫu gia tốc bằng 0 và giá trị gần ngưỡng cảm biến. Script chỉ báo cáo; không tự chỉnh dữ liệu.
+- `RawData.csv` — các dòng nguồn đã gộp, kèm `dataset_file`, `source_file`,
+  `role` và `label`.
+- `Preprocessed.csv` — đặc trưng cửa sổ 400 ms và 500 ms, cùng thông tin nguồn,
+  segment, nhãn và cấu hình cửa sổ.
+- `Train.csv` — cửa sổ normal dùng để fit model.
+- `Test.csv` — cửa sổ normal/anomaly dùng để đánh giá.
 
-## Fine-tune và đánh giá
+Các cửa sổ được tạo riêng trong từng file nguồn và segment; segment mới bắt
+đầu khi lệnh thay đổi, thời gian ESP32 không tăng, hoặc khoảng cách timestamp
+lớn hơn 200 ms. Chỉ các lệnh `len` và `xuong` được đưa vào trích đặc trưng.
+Không ghép cửa sổ qua lần reset timer hoặc qua file khác.
 
-`FineTune.py` trích cửa sổ chuyển động tiến/lùi dài 1.000 ms, bước 250 ms, tối thiểu 15 mẫu mỗi cửa sổ và bỏ 300 ms đầu sau khi segment bắt đầu. Gyro bias lấy từ median `gz` ở các record `cmd == "dung"` trong `Train.csv`, rồi được dùng nhất quán cho train/test.
+## 4. Model và phiên bản
 
-Các cấu hình Isolation Forest được so sánh bằng validation nội bộ tách theo segment từ `Train.csv`. Cấu hình có FPR validation gần contamination đã đặt nhất được chọn; model cuối cùng được fit lại bằng toàn bộ cửa sổ train. `Test.csv` không tham gia chọn cấu hình hoặc fit model, chỉ được chấm một lần sau khi model đã cố định.
+`FineTune.py` tạo ba model trong `Models`:
 
-Output:
+- `isolation_forest_v1.joblib` — IF cửa sổ 500 ms; bản IF có F1 thấp hơn trong
+  lần đánh giá hiện tại.
+- `isolation_forest_v2.joblib` — IF cửa sổ 400 ms; bản IF có F1 cao hơn trong
+  lần đánh giá hiện tại.
+- `robust_zscore.joblib` — baseline robust Z-score cửa sổ 500 ms.
 
-- `Dataset/isolation_forest.joblib`: model, feature schema, gyro bias và cấu hình.
-- `Dataset/test_evaluation.csv`: mỗi cửa sổ từ `Test.csv`, nhãn nếu có, dự đoán và anomaly score.
-- `Dataset/test_evaluation.png`: tỷ lệ bị báo bất thường theo nhãn và phân bố anomaly score.
+`Models/Legacy/isolation_forest_legacy_1s.joblib` là model cũ được lưu để tham
+khảo. Nó không được dùng trong pipeline hiện tại.
 
-Nếu test có nhãn bình thường (`normal`, `binh_thuong` hoặc `healthy`) và nhãn lỗi, CSV console/biểu đồ có thể diễn giải FPR và recall. Nếu không có nhãn thực, kết quả chỉ là tỷ lệ dự đoán bất thường; không xem đó là độ chính xác.
+V1/V2 chỉ thể hiện thứ hạng F1 của hai IF trên bộ dữ liệu và cấu hình hiện tại;
+không phải bảo đảm thứ hạng trên bản ghi mới. Khi chạy lại pipeline, hai model
+được fit lại và file model hiện tại trong `Models` sẽ được cập nhật.
 
-## Chấm điểm log mới
+## 5. Metric hiện tại
 
-Sau khi có model, có thể chấm một CSV IMU khác bằng:
+Các số bên dưới là window-level trên tập test gộp hiện có:
+
+| Model | Cửa sổ | TN | FP | FN | TP | Accuracy | Precision | Recall | F1 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| IF V1 | 500 ms | 40 | 3 | 38 | 76 | 73,9% | 96,2% | 66,7% | 78,8% |
+| IF V2 | 400 ms | 55 | 7 | 33 | 122 | 81,6% | 94,6% | 78,7% | **85,9%** |
+| Robust Z-score | 500 ms | 37 | 6 | 28 | 86 | 78,3% | 93,5% | 75,4% | 83,5% |
+
+Các cửa sổ chồng lấn, nên không độc lập thống kê. Hơn nữa, bản ghi sụt áp đã
+được dùng trong quá trình chọn đặc trưng/cấu hình trước đó. Vì vậy, các metric
+trên là kết quả thử nghiệm, không phải ước lượng khách quan cho các lần thu
+mới. Xem thêm metric theo từng nguồn và theo segment trong `Results/model_metrics.csv`.
+
+## 6. Kết quả và biểu đồ
+
+`FineTune.py` ghi kết quả vào `Results`:
+
+- `model_metrics.csv` — confusion counts, Accuracy, Precision, Recall, F1 và
+  false-positive rate theo model, nguồn và cấp độ window/segment.
+- `model_predictions.csv` — nhãn thực, anomaly score, ngưỡng và dự đoán của
+  từng cửa sổ.
+- `run_summary.json` — cấu hình model cùng nguồn train, calibration và test.
+- `model_comparison.png` — biểu đồ so sánh các metric giữa các model.
+- `confusion_matrix_comparison.png` — confusion matrix Matplotlib của IF V2 và
+  robust Z-score baseline.
+
+Chỉ tạo lại biểu đồ sau khi đã chạy `FineTune.py`:
 
 ```powershell
-python .\EvaluateIMULog.py 'D:\path\to\imu_log.csv'
+python .\PlotModelEvaluation.py
 ```
 
-Script tạo file `<tên_log>_predictions.csv` cạnh log đầu vào, trừ khi truyền thêm `--output`.
+## 7. Chấm một log mới
+
+Sau khi có model trong `Models`, có thể chấm CSV IMU mới:
+
+```powershell
+python .\EvaluateIMULog.py "D:\path\to\imu_log.csv" --model .\Models\isolation_forest_v2.joblib
+python .\EvaluateIMULog.py "D:\path\to\imu_log.csv" --model .\Models\isolation_forest_v1.joblib
+python .\EvaluateIMULog.py "D:\path\to\imu_log.csv" --model .\Models\robust_zscore.joblib
+```
+
+Để chỉ định đường dẫn file dự đoán:
+
+```powershell
+python .\EvaluateIMULog.py "D:\path\to\imu_log.csv" --model .\Models\isolation_forest_v2.joblib --output .\Results\new_log_predictions.csv
+```
+
+Input cần có các cột timestamp, lệnh điều khiển và IMU như những CSV trong
+`RawSources`. Script chỉ tạo cửa sổ từ dữ liệu chuyển động đủ độ dài; nếu
+không có cửa sổ hợp lệ, chương trình sẽ báo lỗi thay vì tạo kết quả rỗng.

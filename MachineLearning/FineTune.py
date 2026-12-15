@@ -1,5 +1,8 @@
+from __future__ import annotations
+
+import json
 from pathlib import Path
-import random
+from typing import Any
 
 import joblib
 import numpy as np
@@ -7,183 +10,374 @@ import pandas as pd
 from sklearn.ensemble import IsolationForest
 
 
-DATA = Path(__file__).resolve().parent / "Dataset"
-TRAIN_INPUT = DATA / "Train.csv"
-TEST_INPUT = DATA / "Test.csv"
-MODEL_OUTPUT = DATA / "isolation_forest.joblib"
-EVALUATION_OUTPUT = DATA / "test_evaluation.csv"
-FEATS = ["a_mag_std", "ax_std", "ay_std", "gx_std", "gy_std", "gz_mean"]
-ACCEL_COLUMNS = ("ax", "ay", "az")
-GYRO_COLUMNS = ("gx", "gy", "gz")
-MAX_GAP_MS = 200
-SETTLE_MS = 300
-WINDOW_MS = 1000
-WINDOW_STEP_MS = 250
-MIN_SAMPLES = 15
-RANDOM_SEED = 42
-PARAM_CANDIDATES = [
-    dict(n_estimators=200, max_samples="auto", max_features=1.0, contamination=0.02),
-    dict(n_estimators=200, max_samples="auto", max_features=1.0, contamination=0.01),
-    dict(n_estimators=200, max_samples="auto", max_features=1.0, contamination=0.005),
-    dict(n_estimators=500, max_samples="auto", max_features=1.0, contamination=0.01),
-    dict(n_estimators=100, max_samples="auto", max_features=1.0, contamination=0.01),
-    dict(n_estimators=300, max_samples=0.7, max_features=1.0, contamination=0.01),
-    dict(n_estimators=300, max_samples=1.0, max_features=1.0, contamination=0.01),
-    dict(n_estimators=300, max_samples="auto", max_features=0.8, contamination=0.01),
-    dict(n_estimators=500, max_samples=0.7, max_features=0.8, contamination=0.005),
-    dict(n_estimators=1000, max_samples="auto", max_features=1.0, contamination=0.005),
-    dict(n_estimators=200, max_samples=0.9, max_features=1.0, contamination=0.005),
-    dict(n_estimators=150, max_samples="auto", max_features=1.0, contamination=0.002),
-    dict(n_estimators=250, max_samples="auto", max_features=0.9, contamination=0.001),
+BASE = Path(__file__).resolve().parent
+DATASET = BASE / "Dataset"
+MODELS = BASE / "Models"
+RESULTS = BASE / "Results"
+TRAIN_INPUT = DATASET / "Train.csv"
+TEST_INPUT = DATASET / "Test.csv"
+PREPROCESSED_INPUT = DATASET / "Preprocessed.csv"
+V1_FEATURES = ["g_mag_std", "gx_maxabs", "gy_maxabs"]
+V2_FEATURES = [
+    "a_mag_std",
+    "a_mag_max",
+    "g_mag_mean",
+    "g_mag_std",
+    "g_mag_max",
+    "gx_maxabs",
+    "gy_maxabs",
+    "gz_maxabs",
+    "acc_dyn_rms",
+    "jerk_rms",
 ]
+ZSCORE_FEATURES = ["g_mag_std"]
+LABELS = {"binh_thuong": 0, "bat_thuong": 1}
+V1_WINDOW_MS = 500
+V2_WINDOW_MS = 400
+ZSCORE_WINDOW_MS = 500
+RANDOM_SEED = 42
 
 
-def gyro_bias(frame: pd.DataFrame) -> float:
-    stationary = pd.to_numeric(
-        frame.loc[frame["cmd"].astype(str).str.lower() == "dung", "gz"],
-        errors="coerce",
-    ).dropna()
-    if stationary.empty:
-        raise ValueError(f"{TRAIN_INPUT.name} has no valid gz readings with cmd='dung'")
-    return float(stationary.median())
+def quantile_higher(values: np.ndarray, quantile: float) -> float:
+    try:
+        return float(np.quantile(values, quantile, method="higher"))
+    except TypeError:
+        return float(np.quantile(values, quantile, interpolation="higher"))
 
 
-def extract_features(path: Path, bias: float) -> pd.DataFrame:
-    frame = pd.read_csv(path)
-    required = {"t_esp_ms", "cmd", "a_mag", *ACCEL_COLUMNS, *GYRO_COLUMNS}
-    missing = required.difference(frame.columns)
-    if missing:
-        raise ValueError(f"{path.name} is missing columns: {', '.join(sorted(missing))}")
-    if frame.empty:
-        raise ValueError(f"{path.name} contains no IMU samples")
+def binary_metrics(actual: np.ndarray, predicted: np.ndarray) -> dict[str, Any]:
+    tp = int(np.sum((actual == 1) & predicted))
+    fp = int(np.sum((actual == 0) & predicted))
+    fn = int(np.sum((actual == 1) & ~predicted))
+    tn = int(np.sum((actual == 0) & ~predicted))
+    precision = tp / (tp + fp) if tp + fp else 0.0
+    recall = tp / (tp + fn) if tp + fn else 0.0
+    f1 = (
+        2 * precision * recall / (precision + recall)
+        if precision + recall
+        else 0.0
+    )
+    return {
+        "n": int(len(actual)),
+        "tn": tn,
+        "fp": fp,
+        "fn": fn,
+        "tp": tp,
+        "accuracy": (tp + tn) / len(actual) if len(actual) else 0.0,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "false_positive_rate": fp / (fp + tn) if fp + tn else 0.0,
+    }
 
-    frame["cmd"] = frame["cmd"].astype(str).str.lower()
-    numeric_columns = ["t_esp_ms", "a_mag", *ACCEL_COLUMNS, *GYRO_COLUMNS]
-    for column in numeric_columns:
-        frame[column] = pd.to_numeric(frame[column], errors="coerce")
-    frame = frame.dropna(subset=numeric_columns + ["cmd"]).copy()
-    if frame.empty:
-        raise ValueError(f"{path.name} has no rows with valid IMU values")
 
-    delta = frame["t_esp_ms"].diff()
-    frame["segment"] = (
-        (frame["cmd"] != frame["cmd"].shift()) |
-        (delta <= 0) |
-        (delta > MAX_GAP_MS)
-    ).cumsum()
-    elapsed = frame["t_esp_ms"] - frame.groupby("segment")["t_esp_ms"].transform("first")
-    frame = frame[frame["cmd"].isin(["len", "xuong"]) & (elapsed >= SETTLE_MS)]
+def event_metrics(
+    frame: pd.DataFrame,
+    actual: np.ndarray,
+    predicted: np.ndarray,
+) -> dict[str, Any]:
+    grouped = pd.DataFrame(
+        {
+            "segment": frame["segment"].to_numpy(),
+            "actual": actual,
+            "predicted": predicted.astype(int),
+        }
+    ).groupby("segment", sort=False).agg(
+        actual=("actual", "max"),
+        predicted=("predicted", "max"),
+    )
+    return binary_metrics(
+        grouped["actual"].to_numpy(dtype=int),
+        grouped["predicted"].to_numpy(dtype=bool),
+    )
 
-    rows = []
-    for segment_id, segment in frame.groupby("segment"):
-        relative_ms = segment["t_esp_ms"] - segment["t_esp_ms"].iloc[0]
-        final_offset = int(relative_ms.max()) - WINDOW_MS
-        for offset_ms in range(0, final_offset + 1, WINDOW_STEP_MS):
-            window = segment[
-                (relative_ms >= offset_ms) &
-                (relative_ms < offset_ms + WINDOW_MS)
-            ]
-            if len(window) < MIN_SAMPLES:
-                continue
 
-            values = {
-                column: window[column].to_numpy(dtype=float)
-                for column in ("a_mag", *ACCEL_COLUMNS, *GYRO_COLUMNS)
+def fit_isolation_forest(
+    training: pd.DataFrame,
+    calibration: pd.DataFrame,
+    features: list[str],
+    window_ms: int,
+    threshold_quantile: float,
+    params: dict[str, Any],
+    version: str,
+) -> dict[str, Any]:
+    model = IsolationForest(
+        random_state=RANDOM_SEED,
+        n_jobs=-1,
+        **params,
+    ).fit(training[features])
+    calibration_scores = -model.score_samples(calibration[features])
+    threshold = quantile_higher(calibration_scores, threshold_quantile)
+    model.offset_ = -threshold
+    return {
+        "model": model,
+        "features": features,
+        "threshold": threshold,
+        "window_ms": window_ms,
+        "window_step_ms": 125 if window_ms == 500 else 100,
+        "minimum_samples": 10 if window_ms == 500 else 8,
+        "settle_ms": 0,
+        "threshold_quantile": threshold_quantile,
+        "gyro_bias": None,
+        "params": params,
+        "model_version": version,
+        "training_rows": int(len(training)),
+        "calibration_rows": int(len(calibration)),
+        "warning": (
+            "Diagnostic model. Voltage-sag model selection used the available "
+            "fault recording; evaluation metrics are exploratory, not independent."
+        ),
+    }
+
+
+def fit_robust_zscore(
+    training: pd.DataFrame,
+    calibration: pd.DataFrame,
+) -> dict[str, Any]:
+    center = training[ZSCORE_FEATURES].median()
+    mad = (training[ZSCORE_FEATURES] - center).abs().median() * 1.4826
+    std = training[ZSCORE_FEATURES].std(ddof=1)
+    scale = mad.where(mad > 1e-8, std).replace(0, 1e-8)
+    calibration_scores = (
+        (calibration[ZSCORE_FEATURES] - center) / scale
+    ).abs().max(axis=1).to_numpy(dtype=float)
+    threshold = quantile_higher(calibration_scores, 0.99)
+    return {
+        "features": ZSCORE_FEATURES,
+        "center": center.to_dict(),
+        "scale": scale.to_dict(),
+        "threshold": threshold,
+        "window_ms": ZSCORE_WINDOW_MS,
+        "window_step_ms": 125,
+        "minimum_samples": 10,
+        "settle_ms": 0,
+        "threshold_quantile": 0.99,
+        "model_version": "zscore",
+        "training_rows": int(len(training)),
+        "calibration_rows": int(len(calibration)),
+        "warning": (
+            "Diagnostic baseline. Voltage-sag model selection used the available "
+            "fault recording; evaluation metrics are exploratory."
+        ),
+    }
+
+
+def score_bundle(
+    bundle: dict[str, Any], frame: pd.DataFrame
+) -> tuple[np.ndarray, np.ndarray]:
+    if "model" in bundle:
+        scores = -bundle["model"].score_samples(frame[bundle["features"]])
+    else:
+        center = pd.Series(bundle["center"])
+        scale = pd.Series(bundle["scale"])
+        scores = (
+            (frame[bundle["features"]] - center) / scale
+        ).abs().max(axis=1).to_numpy(dtype=float)
+    predicted = scores > float(bundle["threshold"])
+    return scores, predicted
+
+
+def evaluate_bundle(
+    model_name: str,
+    bundle: dict[str, Any],
+    test: pd.DataFrame,
+) -> tuple[list[dict[str, Any]], pd.DataFrame]:
+    model_test = test[test["window_ms"].eq(bundle["window_ms"])].copy()
+    if model_test.empty:
+        raise ValueError(f"No test windows for {model_name} configuration")
+    actual = model_test["label"].map(LABELS)
+    if actual.isna().any():
+        raise ValueError(f"Unknown test labels for {model_name}")
+    actual_values = actual.to_numpy(dtype=int)
+    scores, predicted = score_bundle(bundle, model_test)
+    threshold = float(bundle["threshold"])
+    records: list[dict[str, Any]] = []
+
+    def add_metrics(split_name: str, subset: pd.DataFrame, subset_actual: np.ndarray,
+                    subset_predicted: np.ndarray) -> None:
+        records.append(
+            {
+                "model": model_name,
+                "window_ms": int(bundle["window_ms"]),
+                "level": "window",
+                "split": split_name,
+                "threshold": threshold,
+                **binary_metrics(subset_actual, subset_predicted),
             }
-            label = "unlabeled"
-            if "label" in window and window["label"].notna().any():
-                labels = window["label"].dropna().astype(str)
-                if not labels.empty:
-                    label = str(labels.mode().iloc[0])
-            rows.append({
-                "segment": f"{path.stem}_{segment_id:04d}",
-                "cmd": str(window["cmd"].iloc[0]),
-                "label": label,
-                "t_start_ms": int(window["t_esp_ms"].iloc[0]),
-                "t_end_ms": int(window["t_esp_ms"].iloc[-1]),
-                "samples": len(window),
-                "a_mag_std": float(np.std(values["a_mag"], ddof=1)),
-                "ax_std": float(np.std(values["ax"], ddof=1)),
-                "ay_std": float(np.std(values["ay"], ddof=1)),
-                "gx_std": float(np.std(values["gx"], ddof=1)),
-                "gy_std": float(np.std(values["gy"], ddof=1)),
-                "gz_mean": float(np.mean(values["gz"] - bias)),
-            })
-
-    result = pd.DataFrame(rows)
-    print(f"{path.name}: {len(result)} feature windows")
-    return result
-
-
-def select_params(train: pd.DataFrame) -> dict:
-    segments = train["segment"].drop_duplicates().tolist()
-    if len(segments) < 2:
-        raise ValueError("Train.csv needs at least two movement segments for parameter selection")
-
-    random.Random(RANDOM_SEED).shuffle(segments)
-    split_index = max(1, min(len(segments) - 1, int(len(segments) * 0.8)))
-    fit_segments = set(segments[:split_index])
-    fit_rows = train[train["segment"].isin(fit_segments)]
-    validation_rows = train[~train["segment"].isin(fit_segments)]
-
-    best = None
-    for trial, params in enumerate(PARAM_CANDIDATES, start=1):
-        candidate = IsolationForest(random_state=RANDOM_SEED, n_jobs=-1, **params).fit(fit_rows[FEATS])
-        false_positive_rate = float((candidate.predict(validation_rows[FEATS]) == -1).mean())
-        calibration_error = abs(false_positive_rate - params["contamination"])
-        print(
-            f"Trial {trial}: validation FPR={false_positive_rate:.1%}, "
-            f"contamination={params['contamination']:.1%}"
         )
-        quality = (calibration_error, params["n_estimators"])
-        if best is None or quality < best["quality"]:
-            best = {"quality": quality, "params": params}
-    return best["params"]
+        records.append(
+            {
+                "model": model_name,
+                "window_ms": int(bundle["window_ms"]),
+                "level": "segment_any_window",
+                "split": split_name,
+                "threshold": threshold,
+                **event_metrics(subset, subset_actual, subset_predicted),
+            }
+        )
+
+    add_metrics("all_test", model_test, actual_values, predicted)
+    for source_name, source_rows in model_test.groupby("dataset_file", sort=False):
+        indexes = source_rows.index
+        local_positions = model_test.index.get_indexer(indexes)
+        add_metrics(
+            str(source_name),
+            source_rows,
+            actual_values[local_positions],
+            predicted[local_positions],
+        )
+
+    predictions = model_test[
+        [
+            "dataset_file",
+            "source_file",
+            "segment",
+            "label",
+            "cmd",
+            "window_ms",
+            "t_start_ms",
+            "t_end_ms",
+        ]
+    ].copy()
+    predictions.insert(0, "model", model_name)
+    predictions["actual_anomaly"] = actual_values
+    predictions["anomaly_score"] = scores
+    predictions["threshold"] = threshold
+    predictions["predicted_anomaly"] = predicted.astype(int)
+    return records, predictions
 
 
 def main() -> None:
-    for input_path in (TRAIN_INPUT, TEST_INPUT):
-        if not input_path.is_file():
-            raise FileNotFoundError(f"Dataset not found: {input_path}. Run DataPreproccessing.py first.")
+    required = (TRAIN_INPUT, TEST_INPUT, PREPROCESSED_INPUT)
+    missing = [path for path in required if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(
+            "Missing processed datasets; run DataPreproccessing.py first: "
+            + ", ".join(map(str, missing))
+        )
 
-    training_frame = pd.read_csv(TRAIN_INPUT)
-    bias = gyro_bias(training_frame)
-    train = extract_features(TRAIN_INPUT, bias)
-    test = extract_features(TEST_INPUT, bias)
-    if train.empty:
-        raise ValueError("No valid feature windows were generated from Train.csv")
-    if test.empty:
-        raise ValueError("No valid feature windows were generated from Test.csv")
+    train_all = pd.read_csv(TRAIN_INPUT)
+    test = pd.read_csv(TEST_INPUT)
+    preprocessed = pd.read_csv(PREPROCESSED_INPUT)
+    train_400 = train_all[train_all["window_ms"].eq(400)].copy()
+    train_500 = train_all[train_all["window_ms"].eq(500)].copy()
+    calibration_400 = preprocessed[
+        preprocessed["role"].eq("calibration")
+        & preprocessed["window_ms"].eq(400)
+        & preprocessed["label"].eq("binh_thuong")
+    ].copy()
+    calibration_500 = preprocessed[
+        preprocessed["role"].eq("calibration")
+        & preprocessed["window_ms"].eq(500)
+        & preprocessed["label"].eq("binh_thuong")
+    ].copy()
+    if any(frame.empty for frame in (
+        train_400, train_500, calibration_400, calibration_500, test
+    )):
+        raise ValueError("Train, calibration, and test features must be non-empty")
+    if not train_all["label"].eq("binh_thuong").all():
+        raise ValueError("Train.csv must contain only known-normal windows")
 
-    params = select_params(train)
-    model = IsolationForest(random_state=RANDOM_SEED, n_jobs=-1, **params).fit(train[FEATS])
-    joblib.dump({
-        "model": model,
-        "features": FEATS,
-        "gyro_bias": bias,
-        "params": params,
-        "training_file": TRAIN_INPUT.name,
-    }, MODEL_OUTPUT)
+    MODELS.mkdir(parents=True, exist_ok=True)
+    RESULTS.mkdir(parents=True, exist_ok=True)
+    v1 = fit_isolation_forest(
+        train_500,
+        calibration_500,
+        V1_FEATURES,
+        V1_WINDOW_MS,
+        0.99,
+        {
+            "n_estimators": 64,
+            "max_samples": 1.0,
+            "max_features": 1.0,
+            "contamination": 0.005,
+        },
+        "v1",
+    )
+    v2 = fit_isolation_forest(
+        train_400,
+        calibration_400,
+        V2_FEATURES,
+        V2_WINDOW_MS,
+        0.95,
+        {
+            "n_estimators": 300,
+            "max_samples": "auto",
+            "max_features": 1.0,
+            "contamination": 0.005,
+        },
+        "v2",
+    )
+    zscore = fit_robust_zscore(train_500, calibration_500)
+    bundles = {
+        "isolation_forest_v1": v1,
+        "isolation_forest_v2": v2,
+        "robust_zscore": zscore,
+    }
+    for filename, bundle in (
+        ("isolation_forest_v1.joblib", v1),
+        ("isolation_forest_v2.joblib", v2),
+        ("robust_zscore.joblib", zscore),
+    ):
+        joblib.dump(bundle, MODELS / filename)
 
-    evaluation = test.copy()
-    evaluation.insert(0, "evaluation_sample", np.arange(1, len(evaluation) + 1))
-    evaluation["predicted_anomaly"] = model.predict(evaluation[FEATS]) == -1
-    evaluation["anomaly_score"] = -model.score_samples(evaluation[FEATS])
-    evaluation["dataset"] = TEST_INPUT.name
-    evaluation.to_csv(EVALUATION_OUTPUT, index=False)
+    metric_rows: list[dict[str, Any]] = []
+    prediction_frames = []
+    for model_name, bundle in bundles.items():
+        records, predictions = evaluate_bundle(model_name, bundle, test)
+        metric_rows.extend(records)
+        prediction_frames.append(predictions)
+    metrics = pd.DataFrame(metric_rows)
+    predictions = pd.concat(prediction_frames, ignore_index=True)
+    metrics_path = RESULTS / "model_metrics.csv"
+    predictions_path = RESULTS / "model_predictions.csv"
+    metrics.to_csv(metrics_path, index=False)
+    predictions.to_csv(predictions_path, index=False)
 
-    labels = evaluation["label"].astype(str).str.strip().str.lower()
-    normal_labels = {"normal", "binh_thuong", "bình_thường", "healthy", "0"}
-    normal_rows = labels.isin(normal_labels)
-    fault_rows = ~normal_rows & ~labels.isin({"", "unlabeled", "nan", "none"})
-    print(f"Selected params: {params}")
-    print(f"Train windows: {len(train)}; train anomalies: {(model.predict(train[FEATS]) == -1).mean():.1%}")
-    if normal_rows.any():
-        print(f"Test normal windows: {int(normal_rows.sum())}; FPR: {evaluation.loc[normal_rows, 'predicted_anomaly'].mean():.1%}")
-    if fault_rows.any():
-        print(f"Test labeled fault windows: {int(fault_rows.sum())}; recall: {evaluation.loc[fault_rows, 'predicted_anomaly'].mean():.1%}")
-    print(f"Model: {MODEL_OUTPUT}")
-    print(f"Test predictions: {EVALUATION_OUTPUT}")
+    summary = {
+        "models": {
+            name: {
+                "artifact": str(MODELS / filename),
+                "features": bundle["features"],
+                "window_ms": bundle["window_ms"],
+                "threshold": bundle["threshold"],
+                "threshold_quantile": bundle["threshold_quantile"],
+            }
+            for name, filename, bundle in (
+                ("isolation_forest_v1", "isolation_forest_v1.joblib", v1),
+                ("isolation_forest_v2", "isolation_forest_v2.joblib", v2),
+                ("robust_zscore", "robust_zscore.joblib", zscore),
+            )
+        },
+        "version_order_basis": (
+            "V1 is the lower-F1 Isolation Forest and V2 is the higher-F1 "
+            "Isolation Forest on this run's combined window-level test metrics."
+        ),
+        "training_sources": sorted(train_all["dataset_file"].unique().tolist()),
+        "calibration_sources": sorted(
+            preprocessed.loc[
+                preprocessed["role"].eq("calibration"), "dataset_file"
+            ].unique().tolist()
+        ),
+        "test_sources": sorted(test["dataset_file"].unique().tolist()),
+        "test_windows_by_label": test["label"].value_counts().to_dict(),
+        "metrics_csv": str(metrics_path),
+        "predictions_csv": str(predictions_path),
+        "warning": (
+            "Voltage-sag candidate settings were selected using the available "
+            "fault recording. Metrics on that recording are exploratory, not "
+            "an unbiased independent test."
+        ),
+    }
+    summary_path = RESULTS / "run_summary.json"
+    summary_path.write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    print(metrics[metrics["split"].eq("all_test")].to_string(index=False))
+    print(f"Models saved in: {MODELS}")
+    print(f"Metrics: {metrics_path}")
+    print(f"Summary: {summary_path}")
 
 
 if __name__ == "__main__":

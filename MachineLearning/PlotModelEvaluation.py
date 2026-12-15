@@ -1,157 +1,190 @@
+from __future__ import annotations
+
 from pathlib import Path
 
-import joblib
 import matplotlib.pyplot as plt
 import pandas as pd
 
 
-DATA = Path(__file__).resolve().parent / "Dataset"
-TEST_INPUT = DATA / "Test.csv"
-EVALUATION = DATA / "test_evaluation.csv"
-MODEL = DATA / "isolation_forest.joblib"
-OUTPUT = DATA / "test_evaluation.png"
-NORMAL_LABELS = {"normal", "binh_thuong", "bình_thường", "healthy", "0"}
-COLORS = ["#2f855a", "#d97706", "#dc2626", "#2563eb", "#7c3aed", "#0891b2"]
+BASE = Path(__file__).resolve().parent
+RESULTS = BASE / "Results"
+METRICS = RESULTS / "model_metrics.csv"
+OUTPUT = RESULTS / "model_comparison.png"
+CONFUSION_OUTPUT = RESULTS / "confusion_matrix_comparison.png"
+DISPLAY_NAMES = {
+    "isolation_forest_v1": "Isolation Forest V1 (500 ms)",
+    "isolation_forest_v2": "Isolation Forest V2 (400 ms)",
+    "robust_zscore": "Robust Z-score baseline (500 ms)",
+}
 
 
-def display_label(value: str) -> str:
-    normalized = value.strip().lower()
-    if normalized in NORMAL_LABELS:
-        return "Bình thường"
-    if normalized in {"", "unlabeled", "nan", "none"}:
-        return "Chưa gán nhãn"
-    return value
+def draw_confusion_panel(
+    axis,
+    metrics_axis,
+    row: pd.Series,
+    title: str,
+) -> None:
+    matrix = [
+        [int(row["tn"]), int(row["fp"])],
+        [int(row["fn"]), int(row["tp"])],
+    ]
+    image = axis.imshow(
+        matrix,
+        cmap="Blues",
+        interpolation="nearest",
+        aspect="equal",
+    )
+    axis.set_title(title, fontsize=12, weight="bold", loc="left", pad=12)
+    axis.set_xlabel("Predicted")
+    axis.set_ylabel("Actual")
+    axis.set_xticks([0, 1], labels=["Normal", "Anomaly"])
+    axis.set_yticks([0, 1], labels=["Normal", "Anomaly"])
+    axis.set_xticks([x - 0.5 for x in range(3)], minor=True)
+    axis.set_yticks([y - 0.5 for y in range(3)], minor=True)
+    axis.grid(which="minor", color="white", linestyle="-", linewidth=2)
+    axis.tick_params(which="minor", bottom=False, left=False)
+    axis.set_xlim(-0.5, 1.5)
+    axis.set_ylim(1.5, -0.5)
+    threshold = max(max(values) for values in matrix) / 2
+    for row_index in range(2):
+        for column_index in range(2):
+            name = (("TN", "FP"), ("FN", "TP"))[row_index][column_index]
+            value = matrix[row_index][column_index]
+            text_color = "white" if value > threshold else "#111827"
+            axis.text(
+                column_index,
+                row_index,
+                f"{name}\n{value}",
+                ha="center",
+                va="center",
+                color=text_color,
+                fontsize=13,
+                weight="bold",
+            )
+
+    metrics_axis.axis("off")
+    metrics = (
+        ("Accuracy", "accuracy"),
+        ("Precision", "precision"),
+        ("Recall", "recall"),
+        ("F1 score", "f1"),
+    )
+    for index, (label, key) in enumerate(metrics):
+        y = 0.82 - index * 0.21
+        metrics_axis.text(
+            0.05,
+            y,
+            label,
+            fontsize=10,
+            va="center",
+            color="#334155",
+        )
+        metrics_axis.text(
+            0.95,
+            y,
+            f"{float(row[key]):.1%}",
+            fontsize=11,
+            weight="bold",
+            ha="right",
+            va="center",
+            color="#111827",
+        )
 
 
-def load_evaluation(bundle: dict) -> pd.DataFrame:
-    required = {"label", "predicted_anomaly", "anomaly_score"}
-    if EVALUATION.is_file():
-        existing = pd.read_csv(EVALUATION)
-        if required.issubset(existing.columns):
-            return existing
+def plot_confusion_comparison(selected: pd.DataFrame) -> None:
+    isolation = selected.loc[selected["model"].eq("isolation_forest_v2")]
+    baseline = selected.loc[selected["model"].eq("robust_zscore")]
+    if isolation.empty or baseline.empty:
+        raise ValueError(
+            "Metrics must include all_test window-level results for "
+            "isolation_forest_v2 and robust_zscore"
+        )
+    isolation_row = isolation.iloc[0]
+    baseline_row = baseline.iloc[0]
 
-    if not TEST_INPUT.is_file():
-        raise FileNotFoundError(f"Test dataset not found: {TEST_INPUT}. Run DataPreproccessing.py first.")
-    if not bundle.get("features") or bundle.get("gyro_bias") is None:
-        raise ValueError("Model bundle must include features and gyro_bias; run FineTune.py first.")
-
-    try:
-        from .FineTune import extract_features
-    except ImportError:
-        from FineTune import extract_features
-
-    evaluation = extract_features(TEST_INPUT, float(bundle["gyro_bias"]))
-    if evaluation.empty:
-        raise ValueError(f"No eligible movement windows found in {TEST_INPUT.name}")
-    features = bundle["features"]
-    missing_features = set(features).difference(evaluation.columns)
-    if missing_features:
-        raise ValueError(f"Test windows are missing model features: {', '.join(sorted(missing_features))}")
-
-    model = bundle["model"]
-    evaluation.insert(0, "evaluation_sample", range(1, len(evaluation) + 1))
-    evaluation["predicted_anomaly"] = model.predict(evaluation[features]) == -1
-    evaluation["anomaly_score"] = -model.score_samples(evaluation[features])
-    evaluation["dataset"] = TEST_INPUT.name
-    evaluation.to_csv(EVALUATION, index=False)
-    print(f"Test predictions saved: {EVALUATION}")
-    return evaluation
+    fig, axes = plt.subplots(
+        2,
+        2,
+        figsize=(10, 7),
+        gridspec_kw={"width_ratios": [1.2, 1]},
+        constrained_layout=True,
+    )
+    fig.suptitle(
+        "Confusion matrix: best Isolation Forest vs Z-score baseline",
+        fontsize=14,
+        weight="bold",
+        y=0.98,
+    )
+    draw_confusion_panel(
+        axes[0, 0],
+        axes[0, 1],
+        isolation_row,
+        f"Isolation Forest V2 — {int(isolation_row['window_ms'])} ms",
+    )
+    draw_confusion_panel(
+        axes[1, 0],
+        axes[1, 1],
+        baseline_row,
+        f"Robust Z-score baseline — {int(baseline_row['window_ms'])} ms",
+    )
+    fig.text(
+        0.5,
+        0.005,
+        "Window-level metrics on current combined test set; "
+        "overlapping windows are not independent.",
+        ha="center",
+        fontsize=8,
+        color="#475569",
+    )
+    fig.savefig(CONFUSION_OUTPUT, dpi=180, bbox_inches="tight")
+    plt.close(fig)
 
 
 def main() -> None:
-    if not MODEL.is_file():
-        raise FileNotFoundError(f"Trained model not found: {MODEL}")
-
-    bundle = joblib.load(MODEL)
-    frame = load_evaluation(bundle)
-    required = {"label", "predicted_anomaly", "anomaly_score"}
-    missing = required.difference(frame.columns)
-    if missing:
-        raise ValueError(f"{EVALUATION.name} is missing columns: {', '.join(sorted(missing))}")
-    if frame.empty:
-        raise ValueError(f"{EVALUATION.name} contains no evaluation rows")
-
-    frame["label"] = frame["label"].fillna("unlabeled").astype(str)
-    frame["label_display"] = frame["label"].map(display_label)
-    frame["predicted_anomaly"] = frame["predicted_anomaly"].astype(str).str.strip().str.lower().map(
-        {"true": True, "false": False, "1": True, "0": False}
-    )
-    frame["anomaly_score"] = pd.to_numeric(frame["anomaly_score"], errors="coerce")
-    if frame["predicted_anomaly"].isna().any() or frame["anomaly_score"].isna().any():
-        raise ValueError("Evaluation CSV has invalid predictions or anomaly scores")
-
-    threshold = float(-bundle["model"].offset_)
-    groups = list(frame.groupby("label_display", sort=False))
-    labels = [label for label, _ in groups]
-    rates = [float(rows["predicted_anomaly"].mean()) for _, rows in groups]
-    counts = [len(rows) for _, rows in groups]
-    colors = [COLORS[index % len(COLORS)] for index in range(len(labels))]
-
-    fig, (rate_ax, score_ax) = plt.subplots(1, 2, figsize=(13, 5.8))
-    fig.suptitle("Đánh giá Isolation Forest trên Test.csv", fontsize=15, weight="bold")
-
-    positions = list(range(len(labels)))
-    bars = rate_ax.bar(positions, rates, color=colors, width=0.65)
-    rate_ax.set_xticks(positions, labels, rotation=15, ha="right")
-    rate_ax.set_ylim(0, 1.12)
-    rate_ax.set_ylabel("Tỷ lệ dự đoán bất thường")
-    rate_ax.set_title("Tỷ lệ báo bất thường theo nhãn")
-    rate_ax.grid(axis="y", alpha=0.25)
-    for bar, rate, count in zip(bars, rates, counts):
-        rate_ax.text(
-            bar.get_x() + bar.get_width() / 2,
-            rate + 0.025,
-            f"{rate:.1%}\n(n={count})",
-            ha="center",
-            va="bottom",
-            fontsize=9,
+    if not METRICS.is_file():
+        raise FileNotFoundError(
+            f"{METRICS} not found. Run FineTune.py before plotting."
         )
-
-    score_data = [rows["anomaly_score"].to_numpy() for _, rows in groups]
-    box = score_ax.boxplot(
-        score_data,
-        positions=positions,
-        widths=0.55,
-        patch_artist=True,
-        showmeans=True,
+    metrics = pd.read_csv(METRICS)
+    required = {
+        "model", "split", "level", "accuracy", "precision", "recall", "f1",
+    }
+    missing = required.difference(metrics.columns)
+    if missing:
+        raise ValueError(f"Metrics CSV is missing columns: {', '.join(sorted(missing))}")
+    selected = metrics[
+        metrics["split"].eq("all_test") & metrics["level"].eq("window")
+    ].copy()
+    if selected.empty:
+        raise ValueError("No all_test window-level metrics found")
+    selected["display_name"] = selected["model"].map(DISPLAY_NAMES).fillna(
+        selected["model"]
     )
-    for patch, color in zip(box["boxes"], colors):
-        patch.set_facecolor(color)
-        patch.set_alpha(0.65)
-    score_ax.axhline(
-        threshold,
-        color="#111827",
-        linestyle="--",
-        linewidth=1.5,
-        label=f"Ngưỡng = {threshold:.4f}",
-    )
-    score_ax.set_xticks(positions, labels, rotation=15, ha="right")
-    score_ax.set_ylabel("Anomaly score (cao hơn = bất thường hơn)")
-    score_ax.set_title("Phân bố anomaly score")
-    score_ax.grid(axis="y", alpha=0.25)
-    score_ax.legend(loc="best")
+    plot_confusion_comparison(selected)
+    metrics_to_plot = ["accuracy", "precision", "recall", "f1"]
 
-    normalized = frame["label"].str.strip().str.lower()
-    normal_rows = normalized.isin(NORMAL_LABELS)
-    fault_rows = ~normal_rows & ~normalized.isin({"", "unlabeled", "nan", "none"})
-    note_parts = [f"Ngưỡng anomaly score: {threshold:.4f}"]
-    if normal_rows.any():
-        fpr = float(frame.loc[normal_rows, "predicted_anomaly"].mean())
-        note_parts.append(f"FPR nhãn bình thường: {fpr:.1%} (n={int(normal_rows.sum())})")
-    if fault_rows.any():
-        recall = float(frame.loc[fault_rows, "predicted_anomaly"].mean())
-        note_parts.append(f"Recall nhãn lỗi: {recall:.1%} (n={int(fault_rows.sum())})")
-    if not normal_rows.any() and not fault_rows.any():
-        note_parts.append("Test.csv chưa có nhãn thực; biểu đồ chỉ thể hiện tỷ lệ dự đoán.")
-    fig.text(0.5, 0.015, " | ".join(note_parts), ha="center", va="bottom", fontsize=8.5, color="#374151")
-    fig.tight_layout(rect=(0, 0.09, 1, 0.93))
+    fig, axis = plt.subplots(figsize=(11, 6))
+    selected.set_index("display_name")[metrics_to_plot].plot(
+        kind="bar",
+        ax=axis,
+        color=["#64748b", "#7c3aed", "#0891b2", "#dc2626"],
+        width=0.76,
+    )
+    axis.set_ylim(0, 1.05)
+    axis.set_ylabel("Score")
+    axis.set_title("Isolation Forest versions and robust Z-score")
+    axis.set_xlabel("")
+    axis.grid(axis="y", alpha=0.25)
+    axis.legend(loc="lower right", ncols=2)
+    axis.tick_params(axis="x", rotation=12)
+    for container in axis.containers:
+        axis.bar_label(container, fmt="%.2f", padding=2, fontsize=8)
+    fig.tight_layout()
     fig.savefig(OUTPUT, dpi=180, bbox_inches="tight")
     plt.close(fig)
-
-    print(f"Biểu đồ: {OUTPUT}")
-    print(f"Cửa sổ test: {len(frame)}")
-    print(f"Tỷ lệ dự đoán bất thường: {frame['predicted_anomaly'].mean():.1%}")
-    print(f"Ngưỡng anomaly score: {threshold:.6f}")
+    print(f"Confusion matrix comparison: {CONFUSION_OUTPUT}")
+    print(f"Plot saved: {OUTPUT}")
+    print(selected[["model", "window_ms", "accuracy", "precision", "recall", "f1"]].to_string(index=False))
 
 
 if __name__ == "__main__":
