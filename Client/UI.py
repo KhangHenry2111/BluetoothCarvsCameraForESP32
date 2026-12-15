@@ -1,5 +1,7 @@
 import asyncio
+import csv
 import json
+import math
 import os
 import re
 import subprocess
@@ -8,6 +10,336 @@ import webbrowser
 
 import aiohttp
 from aiohttp import web, WSMsgType
+
+
+IMU_KEYS = ["ax", "ay", "az", "gx", "gy", "gz", "pitch", "roll", "a_mag", "g_mag", "temp"]
+FIELDS = ["sample", "ts_ms", "t_esp_ms", "cmd", "auto", "rssi", "front_cm", "rear_cm"] + IMU_KEYS
+record_rows = None
+record_name = "data"
+
+
+def record_imu(p):
+    if record_rows is None:
+        return
+    ts = int(time.time() * 1000)
+    for s in p.get("data", []):
+        record_rows.append({
+            "sample": len(record_rows) + 1, "ts_ms": ts, "t_esp_ms": s.get("t"),
+            "cmd": p.get("cmd"), "auto": int(bool(p.get("auto"))),
+            "rssi": p.get("rssi"), "front_cm": p.get("front"), "rear_cm": p.get("rear"),
+            **{k: s.get(k) for k in IMU_KEYS},
+        })
+
+
+def reset_ml_stream():
+    global ml_segment_cmd, ml_segment_start_ms, ml_last_sample_ms
+    global ml_window_start_ms, ml_window_samples
+    ml_segment_cmd = None
+    ml_segment_start_ms = None
+    ml_last_sample_ms = None
+    ml_window_start_ms = None
+    ml_window_samples = []
+
+
+def load_ml_model():
+    global ml_model, ml_gyro_bias, ml_dataframe, ml_status
+    try:
+        import joblib
+        import pandas
+    except ImportError as e:
+        ml_status = {
+            "text": "ML: THIẾU THƯ VIỆN",
+            "level": "bad",
+            "detail": f"Cài joblib, pandas, numpy, scikit-learn: {e}",
+            "score": None,
+        }
+        log("ML MODEL DISABLED:", repr(e))
+        return
+
+    if not os.path.isfile(ML_MODEL_PATH):
+        ml_status = {
+            "text": "ML: CHƯA CÓ MÔ HÌNH",
+            "level": "bad",
+            "detail": f"Không tìm thấy {ML_MODEL_PATH}",
+            "score": None,
+        }
+        log("ML MODEL NOT FOUND:", ML_MODEL_PATH)
+        return
+
+    bundle = joblib.load(ML_MODEL_PATH)
+    if bundle.get("features") != ML_FEATURES:
+        raise ValueError(
+            f"Model feature schema mismatch: expected {ML_FEATURES}, "
+            f"received {bundle.get('features')}"
+        )
+    ml_model = bundle["model"]
+    ml_gyro_bias = float(bundle["gyro_bias"])
+    ml_dataframe = pandas.DataFrame
+    ml_status = {
+        "text": "ML: SẴN SÀNG",
+        "level": "ok",
+        "detail": "Chờ xe chạy tiến/lùi để phân tích",
+        "score": None,
+    }
+    log("ML MODEL LOADED:", ML_MODEL_PATH, "| BIAS:", ml_gyro_bias)
+
+
+async def publish_ml_status(text, level, detail, score=None):
+    global ml_status
+    status = {"text": text, "level": level, "detail": detail, "score": score}
+    if status == ml_status:
+        return
+    ml_status = status
+    await broadcast({"ml": status})
+
+
+async def process_ml_packet(packet):
+    global ml_segment_cmd, ml_segment_start_ms, ml_last_sample_ms
+    global ml_window_start_ms, ml_window_samples
+
+    if ml_model is None:
+        return
+
+    command = packet.get("cmd")
+    for sample in packet.get("data", []):
+        try:
+            sample_ms = int(sample["t"])
+            axes = {
+                key: float(sample[key])
+                for key in ("ax", "ay", "az", "gx", "gy", "gz")
+            }
+            if not all(math.isfinite(value) for value in axes.values()):
+                raise ValueError("IMU sample contains a non-finite value")
+        except (KeyError, TypeError, ValueError) as e:
+            reset_ml_stream()
+            await publish_ml_status(
+                "ML: DỮ LIỆU LỖI", "bad", f"Mẫu IMU không hợp lệ: {e}"
+            )
+            continue
+
+        gap = sample_ms - ml_last_sample_ms if ml_last_sample_ms is not None else None
+        new_segment = (
+            ml_segment_cmd is None or command != ml_segment_cmd or
+            (gap is not None and (gap <= 0 or gap > ML_MAX_GAP_MS))
+        )
+        if new_segment:
+            reset_ml_stream()
+            ml_segment_cmd = command
+            ml_segment_start_ms = sample_ms
+            ml_last_sample_ms = sample_ms
+            if command in ("len", "xuong"):
+                await publish_ml_status(
+                    "ML: ĐANG ỔN ĐỊNH", "warn",
+                    "Bỏ qua 300 ms đầu sau khi đổi lệnh",
+                )
+            else:
+                await publish_ml_status(
+                    "ML: CHỜ XE CHẠY", "warn",
+                    "Mô hình phân tích khi xe tiến hoặc lùi",
+                )
+            continue
+
+        ml_last_sample_ms = sample_ms
+        if command not in ("len", "xuong"):
+            await publish_ml_status(
+                "ML: CHỜ XE CHẠY", "warn",
+                "Mô hình phân tích khi xe tiến hoặc lùi",
+            )
+            continue
+
+        if sample_ms - ml_segment_start_ms < ML_SETTLE_MS:
+            continue
+
+        if ml_window_start_ms is None:
+            ml_window_start_ms = sample_ms
+            ml_window_samples = []
+            await publish_ml_status(
+                "ML: ĐANG THU MẪU", "warn",
+                "Đang thu thập cửa sổ chuyển động MPU6050",
+            )
+
+        axes["t"] = sample_ms
+        axes["a_mag"] = math.sqrt(
+            axes["ax"] ** 2 + axes["ay"] ** 2 + axes["az"] ** 2
+        )
+        ml_window_samples.append(axes)
+
+        while (
+            ml_window_start_ms is not None and
+            sample_ms - ml_window_start_ms > ML_WINDOW_MS - 300
+        ):
+            window_end = ml_window_start_ms + ML_WINDOW_MS
+            window = [
+                row for row in ml_window_samples
+                if ml_window_start_ms <= row["t"] < window_end
+            ]
+            if len(window) >= ML_MIN_SAMPLES:
+                def sample_std(values):
+                    mean = sum(values) / len(values)
+                    return math.sqrt(
+                        sum((value - mean) ** 2 for value in values) / (len(values) - 1)
+                    )
+
+                features = {
+                    "a_mag_std": sample_std([row["a_mag"] for row in window]),
+                    "ax_std": sample_std([row["ax"] for row in window]),
+                    "ay_std": sample_std([row["ay"] for row in window]),
+                    "gx_std": sample_std([row["gx"] for row in window]),
+                    "gy_std": sample_std([row["gy"] for row in window]),
+                    "gz_mean": sum(row["gz"] - ml_gyro_bias for row in window) / len(window),
+                }
+                frame = ml_dataframe([features], columns=ML_FEATURES)
+                anomaly_score = float(-ml_model.score_samples(frame)[0])
+                threshold = float(-ml_model.offset_)
+                is_anomaly = anomaly_score > threshold
+                if is_anomaly:
+                    await publish_ml_status(
+                        "ML: BẤT THƯỜNG", "bad",
+                        f"Điểm {anomaly_score:.4f} > ngưỡng {threshold:.4f} | {command}",
+                        anomaly_score,
+                    )
+                else:
+                    await publish_ml_status(
+                        "ML: BÌNH THƯỜNG", "ok",
+                        f"Điểm {anomaly_score:.4f} | ngưỡng {threshold:.4f} | {command}",
+                        anomaly_score,
+                    )
+            ml_window_start_ms += ML_WINDOW_STEP_MS
+            ml_window_samples = [
+                row for row in ml_window_samples
+                if row["t"] >= ml_window_start_ms
+            ]
+
+
+def evaluate_recording_csv(csv_path):
+    if ml_model is None or ml_dataframe is None:
+        raise RuntimeError("Mô hình ML chưa sẵn sàng")
+
+    segments = []
+    current_segment = []
+    previous_ms = None
+    previous_cmd = None
+
+    with open(csv_path, newline="", encoding="utf-8-sig") as source:
+        reader = csv.DictReader(source)
+        required = {"t_esp_ms", "cmd", "ax", "ay", "az", "gx", "gy", "gz"}
+        missing = required.difference(reader.fieldnames or ())
+        if missing:
+            raise ValueError(f"CSV thiếu cột: {', '.join(sorted(missing))}")
+
+        for line_number, row in enumerate(reader, start=2):
+            try:
+                sample = {
+                    "t": int(row["t_esp_ms"]),
+                    "cmd": row["cmd"].strip().lower(),
+                    **{
+                        key: float(row[key])
+                        for key in ("ax", "ay", "az", "gx", "gy", "gz")
+                    },
+                }
+                if not all(math.isfinite(sample[key]) for key in ("ax", "ay", "az", "gx", "gy", "gz")):
+                    raise ValueError("giá trị IMU không hữu hạn")
+            except (TypeError, ValueError, KeyError) as e:
+                raise ValueError(f"Dòng CSV {line_number} không hợp lệ: {e}") from e
+
+            gap = sample["t"] - previous_ms if previous_ms is not None else None
+            starts_segment = (
+                previous_ms is None or sample["cmd"] != previous_cmd or
+                gap <= 0 or gap > ML_EVALUATION_MAX_GAP_MS
+            )
+            if starts_segment and current_segment:
+                segments.append(current_segment)
+                current_segment = []
+            current_segment.append(sample)
+            previous_ms = sample["t"]
+            previous_cmd = sample["cmd"]
+
+    if current_segment:
+        segments.append(current_segment)
+
+    prediction_rows = []
+    for segment_id, segment in enumerate(segments, start=1):
+        command = segment[0]["cmd"]
+        if command not in ("len", "xuong"):
+            continue
+
+        segment_start_ms = segment[0]["t"]
+        settled = [
+            sample for sample in segment
+            if sample["t"] - segment_start_ms >= ML_EVALUATION_SETTLE_MS
+        ]
+        if not settled:
+            continue
+
+        first_sample_ms = settled[0]["t"]
+        relative_end_ms = settled[-1]["t"] - first_sample_ms
+        for offset_ms in range(
+            0, int(relative_end_ms) - 700, ML_EVALUATION_WINDOW_STEP_MS
+        ):
+            window_start_ms = first_sample_ms + offset_ms
+            window_end_ms = window_start_ms + ML_EVALUATION_WINDOW_MS
+            window = [
+                sample for sample in settled
+                if window_start_ms <= sample["t"] < window_end_ms
+            ]
+            if len(window) < ML_EVALUATION_MIN_SAMPLES:
+                continue
+
+            acc_magnitudes = [
+                math.sqrt(sample["ax"] ** 2 + sample["ay"] ** 2 + sample["az"] ** 2)
+                for sample in window
+            ]
+
+            def sample_std(values):
+                mean = sum(values) / len(values)
+                return math.sqrt(
+                    sum((value - mean) ** 2 for value in values) / (len(values) - 1)
+                )
+
+            prediction_rows.append({
+                "segment": segment_id,
+                "cmd": command,
+                "t_start_ms": window[0]["t"],
+                "t_end_ms": window[-1]["t"],
+                "samples": len(window),
+                "a_mag_std": sample_std(acc_magnitudes),
+                "ax_std": sample_std([sample["ax"] for sample in window]),
+                "ay_std": sample_std([sample["ay"] for sample in window]),
+                "gx_std": sample_std([sample["gx"] for sample in window]),
+                "gy_std": sample_std([sample["gy"] for sample in window]),
+                "gz_mean": sum(sample["gz"] - ml_gyro_bias for sample in window) / len(window),
+            })
+
+    if not prediction_rows:
+        raise ValueError("CSV chưa có đủ mẫu tiến/lùi để tạo cửa sổ đánh giá")
+
+    frame = ml_dataframe(
+        [{key: row[key] for key in ML_EVALUATION_FEATURES} for row in prediction_rows],
+        columns=ML_EVALUATION_FEATURES,
+    )
+    threshold = float(-ml_model.offset_)
+    scores = -ml_model.score_samples(frame)
+    for row, score in zip(prediction_rows, scores):
+        row["anomaly_score"] = float(score)
+        row["threshold"] = threshold
+        row["prediction"] = "bat_thuong" if score > threshold else "binh_thuong"
+
+    output_path = os.path.splitext(csv_path)[0] + "_predictions.csv"
+    with open(output_path, "w", newline="", encoding="utf-8") as destination:
+        writer = csv.DictWriter(destination, fieldnames=list(prediction_rows[0]))
+        writer.writeheader()
+        writer.writerows(prediction_rows)
+
+    anomaly_rows = [row for row in prediction_rows if row["prediction"] == "bat_thuong"]
+    return {
+        "windows": len(prediction_rows),
+        "anomalies": len(anomaly_rows),
+        "normal": len(prediction_rows) - len(anomaly_rows),
+        "threshold": threshold,
+        "max_score": max(row["anomaly_score"] for row in prediction_rows),
+        "top_anomaly": max(anomaly_rows, key=lambda row: row["anomaly_score"]) if anomaly_rows else None,
+        "predictions_path": output_path,
+    }
 
 
 # ==========================================
@@ -27,6 +359,22 @@ OFFLINE_SAVE_DIR = os.path.join(BASE_DIR, "offline_captures")
 
 UI_HOST = "127.0.0.1"
 UI_PORT = 8000
+ML_MODEL_PATH = os.path.abspath(os.path.join(
+    BASE_DIR, "..", "MachineLearning", "Dataset", "isolation_forest.joblib"
+))
+ML_FEATURES = ["a_mag_std", "ax_std", "ay_std", "gx_std", "gy_std", "gz_mean"]
+ML_WINDOW_MS = 1000
+ML_WINDOW_STEP_MS = 250
+ML_MIN_SAMPLES = 15
+ML_SETTLE_MS = 300
+ML_MAX_GAP_MS = 200
+RECORD_LOG_DIR = os.path.join(BASE_DIR, "logs")
+ML_EVALUATION_FEATURES = ["a_mag_std", "ax_std", "ay_std", "gx_std", "gy_std", "gz_mean"]
+ML_EVALUATION_MAX_GAP_MS = 200
+ML_EVALUATION_SETTLE_MS = 300
+ML_EVALUATION_WINDOW_MS = 1000
+ML_EVALUATION_WINDOW_STEP_MS = 250
+ML_EVALUATION_MIN_SAMPLES = 15
 
 ESP_HEARTBEAT = 15
 ESP_MAX_MSG_SIZE = 64 * 1024
@@ -53,6 +401,20 @@ latest_sensor = None
 latest_rssi = None
 last_sensor_rx = 0.0
 last_logged_level = None
+ml_model = None
+ml_gyro_bias = 0.0
+ml_dataframe = None
+ml_status = {
+    "text": "ML: CHƯA KHỞI TẠO",
+    "level": "warn",
+    "detail": "Đang nạp mô hình...",
+    "score": None,
+}
+ml_segment_cmd = None
+ml_segment_start_ms = None
+ml_last_sample_ms = None
+ml_window_start_ms = None
+ml_window_samples = []
 
 cam_offline_state = {
     "online": False,
@@ -715,6 +1077,22 @@ HTML = r"""
             border-color: rgba(255, 90, 77, 0.6);
         }
 
+        .record-eval {
+            margin-top: 8px;
+            padding: 8px 10px;
+            border: 1px solid var(--line);
+            border-radius: 8px;
+            background: rgba(108, 196, 240, 0.05);
+            font-size: 11px;
+            line-height: 1.5;
+        }
+
+        .record-eval a {
+            color: var(--accent);
+            display: block;
+            margin-top: 4px;
+        }
+
         .chart-card {
             flex: none;
             background: linear-gradient(165deg, #0d0e11, #08080a);
@@ -884,7 +1262,7 @@ HTML = r"""
                     <span>Cảm biến &amp; Biểu đồ</span>
                     <div class="panel-head-tools">
                         <span id="chartWindow">60s</span>
-                        <button type="button" class="mini-btn" onclick="exportSamplesCSV()">Xuất CSV</button>
+                        <button type="button" class="mini-btn" onclick="toggleRecord(this)">Ghi CSV</button>
                     </div>
                 </div>
 
@@ -902,9 +1280,14 @@ HTML = r"""
                         </div>
                         <div class="mpu-strip" id="liveMpu">MPU6050: Đang chờ dữ liệu...</div>
                         <div class="sensor-foot">
+                            <span class="sensor-pill" id="liveMlPill" data-level="warn">ML: ĐANG NẠP</span>
+                            <span id="liveMlDetail">Đang khởi tạo mô hình MPU6050...</span>
+                        </div>
+                        <div class="sensor-foot">
                             <span class="sensor-pill" id="liveLevel">CHỜ DỮ LIỆU</span>
                             <span id="liveSensorMsg">Đang chờ ESP32-CAR...</span>
                         </div>
+                        <div class="record-eval" id="recordEvalResult" hidden></div>
                     </div>
                 </div>
             </div>
@@ -944,6 +1327,9 @@ HTML = r"""
     const liveMpu = document.getElementById("liveMpu");
     const liveLevel = document.getElementById("liveLevel");
     const liveSensorMsg = document.getElementById("liveSensorMsg");
+    const liveMlPill = document.getElementById("liveMlPill");
+    const liveMlDetail = document.getElementById("liveMlDetail");
+    const recordEvalResult = document.getElementById("recordEvalResult");
 
     const camOfflinePill = document.getElementById("camOfflinePill");
     const camOfflineMeta = document.getElementById("camOfflineMeta");
@@ -969,7 +1355,7 @@ HTML = r"""
 
     const RESERVED_KEYS = [
         "status", "controller", "active_cmd", "source",
-        "sensor_level", "sensor_status", "mpu_ok", "cam_offline"
+        "sensor_level", "sensor_status", "mpu_ok", "cam_offline", "ml"
     ];
 
     function setBadge(element, text) {
@@ -995,26 +1381,67 @@ HTML = r"""
         });
     }
 
-    function exportSamplesCSV() {
-        if (sampleBuffer.length === 0) {
-            alert("Chưa có mẫu dữ liệu nào để xuất CSV!");
-            return;
+    let recording = false;
+    async function toggleRecord(btn) {
+        let url = "/api/record";
+        if (!recording) {
+            const name = prompt("Tên file (vd: fault_stuck)", "fault_stuck");
+            if (!name) return;
+            url += "?name=" + encodeURIComponent(name);
+            recordEvalResult.hidden = true;
+        } else {
+            btn.disabled = true;
+            btn.textContent = "Đang đánh giá...";
         }
-        const header = "sample,ts_ms,front_cm,rear_cm,ax,ay,az,gx,gy,gz,pitch,roll,temp";
-        const rows = sampleBuffer.map((r, i) => [
-            i + 1, r.ts_ms,
-            r.front ?? "", r.back ?? "",
-            r.ax ?? "", r.ay ?? "", r.az ?? "",
-            r.gx ?? "", r.gy ?? "", r.gz ?? "",
-            r.pitch ?? "", r.roll ?? "", r.temp ?? ""
-        ].join(","));
-        const csv = [header].concat(rows).join("\n");
-        const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-        const a = document.createElement("a");
-        a.href = URL.createObjectURL(blob);
-        a.download = "esp32_car_samples_" + Date.now() + ".csv";
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        try {
+            const response = await fetch(url, { method: "POST" });
+            const d = await response.json();
+            if (!response.ok) throw new Error(d.error || "Không thể hoàn tất ghi CSV");
+            recording = d.recording;
+            btn.textContent = recording ? "Dừng ghi" : "Ghi CSV";
+            if (!recording) renderRecordEvaluation(d);
+        } catch (error) {
+            recordEvalResult.hidden = false;
+            recordEvalResult.textContent = "Lỗi: " + error.message;
+            btn.textContent = recording ? "Dừng ghi" : "Ghi CSV";
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    function renderRecordEvaluation(result) {
+        recordEvalResult.hidden = false;
+        recordEvalResult.replaceChildren();
+
+        const heading = document.createElement("strong");
+        heading.textContent = result.evaluation_error
+            ? "Đã lưu CSV nhưng đánh giá thất bại"
+            : "Kết quả đánh giá model";
+        recordEvalResult.appendChild(heading);
+
+        const summary = document.createElement("div");
+        if (result.evaluation_error) {
+            summary.textContent = result.evaluation_error;
+        } else {
+            const report = result.evaluation;
+            const top = report.top_anomaly;
+            summary.textContent =
+                "CSV: " + result.rows + " mẫu | Cửa sổ đã chấm: " + report.windows +
+                " | Bất thường: " + report.anomalies +
+                " | Bình thường: " + report.normal +
+                " | Ngưỡng: " + Number(report.threshold).toFixed(4) +
+                (top ? " | Cao nhất: " + Number(top.anomaly_score).toFixed(4) +
+                    " (" + top.cmd + ", t=" + top.t_start_ms + " ms)" : "");
+        }
+        recordEvalResult.appendChild(summary);
+
+        if (result.evaluation_url) {
+            const link = document.createElement("a");
+            link.href = result.evaluation_url;
+            link.textContent = "Tải CSV dự đoán theo từng cửa sổ";
+            link.download = "";
+            recordEvalResult.appendChild(link);
+        }
     }
 
     // ==========================================
@@ -1372,6 +1799,11 @@ HTML = r"""
         if (data.sensor_status) {
             liveSensorMsg.textContent = String(data.sensor_status);
         }
+        if (data.ml) {
+            liveMlPill.textContent = data.ml.text || "ML: CHƯA CÓ TRẠNG THÁI";
+            liveMlPill.dataset.level = data.ml.level || "warn";
+            liveMlDetail.textContent = data.ml.detail || "";
+        }
     }
 
     function pushTelemetrySamples(data) {
@@ -1673,7 +2105,7 @@ HTML = r"""
                 updateSensorLiveCard(data);
 
                 Object.keys(data).forEach((key) => {
-                    if (!["status", "controller", "active_cmd", "source", "cam_offline"].includes(key)) {
+                    if (!["status", "controller", "active_cmd", "source", "cam_offline", "ml"].includes(key)) {
                         telemetry[key] = data[key];
                     }
                 });
@@ -2197,6 +2629,52 @@ async def index(request):
     return web.Response(text=html, content_type="text/html", headers={"Cache-Control": "no-store"})
 
 
+async def api_record(request):
+    global record_rows, record_name
+    if record_rows is None:
+        record_name = re.sub(r"\W", "_", request.query.get("name", "data"))
+        record_rows = []
+        return web.json_response({"recording": True})
+
+    rows, record_rows = record_rows, None
+    os.makedirs(RECORD_LOG_DIR, exist_ok=True)
+    path = os.path.join(RECORD_LOG_DIR, f"{record_name}_{time.strftime('%H%M%S')}.csv")
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    response = {
+        "recording": False,
+        "saved": True,
+        "rows": len(rows),
+        "path": path,
+    }
+    try:
+        evaluation = await asyncio.to_thread(evaluate_recording_csv, path)
+    except (RuntimeError, ValueError, OSError) as e:
+        response["evaluation_error"] = str(e)
+        return web.json_response(response)
+
+    response["evaluation"] = evaluation
+    response["evaluation_url"] = f"/logs/{os.path.basename(evaluation['predictions_path'])}"
+    return web.json_response(response)
+
+
+async def serve_record_predictions(request):
+    filename = os.path.basename(request.match_info["filename"])
+    if not filename.endswith("_predictions.csv"):
+        raise web.HTTPNotFound()
+    full_path = os.path.abspath(os.path.join(RECORD_LOG_DIR, filename))
+    root_path = os.path.abspath(RECORD_LOG_DIR)
+    if os.path.commonpath((root_path, full_path)) != root_path or not os.path.isfile(full_path):
+        raise web.HTTPNotFound()
+    return web.FileResponse(
+        full_path,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 async def api_offline_recent(request):
     items, total = list_saved_offline_images(limit=40)
     return web.json_response({
@@ -2241,6 +2719,7 @@ async def ws_ui(request):
     await ws.send_json({"controller": controller_status})
     if latest_sensor is not None:
         await ws.send_json(latest_sensor)
+    await ws.send_json({"ml": ml_status})
     if latest_rssi is not None:
         await ws.send_json({"rssi": latest_rssi})
 
@@ -2295,13 +2774,21 @@ async def esp_loop():
                     connected = True
                     log("ESP32 CONNECTED")
                     await broadcast({"status": "ESP32 da ket noi"})
+                    reset_ml_stream()
+                    await broadcast({"ml": ml_status})
                     await send_to_esp('{"cmd":"sensor"}')
+                    await send_to_esp('{"cmd":"sub"}')
 
                     async for msg in ws:
                         if msg.type == WSMsgType.TEXT:
                             try:
                                 data = json.loads(msg.data)
                                 msg_type = data.get("type")
+
+                                if msg_type == "imu":
+                                    record_imu(data)
+                                    await process_ml_packet(data)
+                                    continue
 
                                 if msg_type == "sensor":
                                     await handle_sensor_payload(data, source="WS")
@@ -2364,10 +2851,15 @@ async def esp_loop():
                 controller_last_command = None
                 active_cmd = "dung"
                 latest_rssi = None
+                reset_ml_stream()
 
             if connected:
                 log("ESP32 DISCONNECTED")
                 await broadcast({"status": "ESP32 mat ket noi"})
+                await publish_ml_status(
+                    "ML: MẤT ESP32", "bad",
+                    "Đang chờ kết nối lại để nhận dữ liệu MPU6050",
+                )
 
             await asyncio.sleep(2)
 
@@ -2379,6 +2871,7 @@ async def esp_loop():
 async def background(app):
     global esp_send_lock
     esp_send_lock = asyncio.Lock()
+    load_ml_model()
 
     async def status_loop():
         while True:
@@ -2419,6 +2912,8 @@ app = web.Application()
 app.add_routes([
     web.get("/", index),
     web.get("/ws/ui", ws_ui),
+    web.post("/api/record", api_record),
+    web.get("/logs/{filename}", serve_record_predictions),
     web.get("/api/offline/recent", api_offline_recent),
     web.post("/api/offline/clear", api_offline_clear),
     web.get("/offline/{day}/{filename}", serve_offline_image),
