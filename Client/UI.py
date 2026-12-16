@@ -12,20 +12,117 @@ import aiohttp
 from aiohttp import web, WSMsgType
 
 
+# ==========================================
+# CONFIGURATION
+# ==========================================
+
+ESP_URL = "ws://192.168.4.12:80/ws"
+ESP_SENSOR_HTTP_URL = "http://192.168.4.12/sensor"
+
+CAMERA_URL = "ws://192.168.4.10/ws"
+CAMERA_HTTP_BASE = "http://192.168.4.10"
+CAMERA_MJPEG_URL = "http://192.168.4.10:81/stream"
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+OFFLINE_SAVE_DIR = os.path.join(BASE_DIR, "offline_captures")
+RECORD_LOG_DIR = os.path.join(BASE_DIR, "logs")
+
+UI_HOST = "127.0.0.1"
+UI_PORT = 8000
+
+# --- Machine Learning V2 (giữ nguyên hoàn toàn logic V2) ---
+ML_MODEL_PATH = os.path.abspath(os.path.join(
+    BASE_DIR, "..", "MachineLearning", "Models", "isolation_forest_v2.joblib"
+))
+ML_FEATURES = [
+    "a_mag_std",
+    "a_mag_max",
+    "g_mag_mean",
+    "g_mag_std",
+    "g_mag_max",
+    "gx_maxabs",
+    "gy_maxabs",
+    "gz_maxabs",
+    "acc_dyn_rms",
+    "jerk_rms",
+]
+ML_WINDOW_MS = 400
+ML_WINDOW_STEP_MS = 100
+ML_MIN_SAMPLES = 8
+ML_SETTLE_MS = 0
+ML_MAX_GAP_MS = 200
+ml_threshold = None
+
 IMU_KEYS = ["ax", "ay", "az", "gx", "gy", "gz", "pitch", "roll", "a_mag", "g_mag", "temp"]
 FIELDS = ["sample", "ts_ms", "t_esp_ms", "cmd", "auto", "rssi", "front_cm", "rear_cm"] + IMU_KEYS
+
+ESP_HEARTBEAT = 25
+ESP_MAX_MSG_SIZE = 64 * 1024
+
+KEEPALIVE_S = 0.3
+SENSOR_POLL_S = 0.4
+
+ON_THRESHOLD = 0.35
+OFF_THRESHOLD = 0.22
+MIN_INTERVAL = 0.25
+
+VALID_COMMANDS = {"len", "xuong", "trai", "phai", "dung"}
+
+esp = None
+esp_send_lock = None
+uis = set()
+controller_status = "Chưa kết nối"
+controller_last_command = None
+
+active_cmd = "dung"
+last_send = 0.0
+
+latest_sensor = None
+latest_rssi = None
+last_sensor_rx = 0.0
+last_logged_level = None
+
 record_rows = None
 record_name = "data"
 
+ml_model = None
+ml_gyro_bias = 0.0
+ml_dataframe = None
+ml_status = {
+    "text": "ML: CHƯA KHỞI TẠO",
+    "level": "warn",
+    "detail": "Đang nạp mô hình...",
+    "score": None,
+}
+ml_segment_cmd = None
+ml_segment_start_ms = None
+ml_last_sample_ms = None
+ml_window_start_ms = None
+ml_window_samples = []
+
+cam_offline_state = {
+    "online": False,
+    "syncing": False,
+    "buffered": 0,
+    "free_psram_kb": 0,
+    "recovered_session": 0,
+    "last_msg": "Đang chờ kết nối ESP32-S3-CAM..."
+}
+
+
+# ==========================================
+# MACHINE LEARNING V2 & RECORDING LOGIC
+# ==========================================
 
 def record_imu(p):
     if record_rows is None:
         return
     ts = int(time.time() * 1000)
+    cmd_val = p.get("cmd") or active_cmd or "dung"
     for s in p.get("data", []):
         record_rows.append({
             "sample": len(record_rows) + 1, "ts_ms": ts, "t_esp_ms": s.get("t"),
-            "cmd": p.get("cmd"), "auto": int(bool(p.get("auto"))),
+            "cmd": cmd_val, "auto": int(bool(p.get("auto"))),
             "rssi": p.get("rssi"), "front_cm": p.get("front"), "rear_cm": p.get("rear"),
             **{k: s.get(k) for k in IMU_KEYS},
         })
@@ -414,858 +511,200 @@ def evaluate_recording_csv(csv_path):
 
 
 # ==========================================
-# CONFIGURATION
-# ==========================================
-
-ESP_URL = "ws://192.168.4.12:80/ws"
-ESP_SENSOR_HTTP_URL = "http://192.168.4.12/sensor"
-
-# Địa chỉ camera ESP32-S3-CAM (IP tĩnh .10 - Wi-Fi AP ESP32-CAR)
-CAMERA_URL = "ws://192.168.4.10/ws"
-CAMERA_HTTP_BASE = "http://192.168.4.10"
-CAMERA_MJPEG_URL = "http://192.168.4.10:81/stream"
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-OFFLINE_SAVE_DIR = os.path.join(BASE_DIR, "offline_captures")
-
-UI_HOST = "127.0.0.1"
-UI_PORT = 8000
-ML_MODEL_PATH = os.path.abspath(os.path.join(
-    BASE_DIR, "..", "MachineLearning", "Models", "isolation_forest_v2.joblib"
-))
-ML_FEATURES = [
-    "a_mag_std",
-    "a_mag_max",
-    "g_mag_mean",
-    "g_mag_std",
-    "g_mag_max",
-    "gx_maxabs",
-    "gy_maxabs",
-    "gz_maxabs",
-    "acc_dyn_rms",
-    "jerk_rms",
-]
-ML_WINDOW_MS = 400
-ML_WINDOW_STEP_MS = 100
-ML_MIN_SAMPLES = 8
-ML_SETTLE_MS = 0
-ML_MAX_GAP_MS = 200
-RECORD_LOG_DIR = os.path.join(BASE_DIR, "logs")
-ml_threshold = None
-
-ESP_HEARTBEAT = 15
-ESP_MAX_MSG_SIZE = 64 * 1024
-
-KEEPALIVE_S = 0.3
-SENSOR_POLL_S = 0.3
-
-ON_THRESHOLD = 0.35
-OFF_THRESHOLD = 0.22
-MIN_INTERVAL = 0.10
-
-VALID_COMMANDS = {"len", "xuong", "trai", "phai", "dung"}
-
-esp = None
-esp_send_lock = None
-uis = set()
-controller_status = "Chưa kết nối"
-controller_last_command = None
-
-active_cmd = "dung"
-last_send = 0.0
-
-latest_sensor = None
-latest_rssi = None
-last_sensor_rx = 0.0
-last_logged_level = None
-ml_model = None
-ml_gyro_bias = 0.0
-ml_dataframe = None
-ml_status = {
-    "text": "ML: CHƯA KHỞI TẠO",
-    "level": "warn",
-    "detail": "Đang nạp mô hình...",
-    "score": None,
-}
-ml_segment_cmd = None
-ml_segment_start_ms = None
-ml_last_sample_ms = None
-ml_window_start_ms = None
-ml_window_samples = []
-
-cam_offline_state = {
-    "online": False,
-    "syncing": False,
-    "buffered": 0,
-    "free_psram_kb": 0,
-    "recovered_session": 0,
-    "last_msg": "Đang chờ kết nối ESP32-S3-CAM..."
-}
-
-
-# ==========================================
 # HTML INTERFACE
 # ==========================================
 
-HTML = r"""
-<!DOCTYPE html>
+HTML = r"""<!DOCTYPE html>
 <html lang="vi">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>ESP32 Car Controller</title>
-
     <style>
         :root {
-            --bg: #0a0a0c;
-            --surface: #15171c;
-            --surface-2: #1c1f26;
-            --line: rgba(245, 183, 43, 0.22);
-            --line-strong: rgba(245, 183, 43, 0.6);
-            --text: #f3e9d2;
-            --muted: #a8987a;
-            --accent: #ffc83d;
-            --accent-dark: #d9961a;
-            --ok: #8fe06a;
-            --bad: #ff5a4d;
-            --warn: #ffc83d;
+            --bg: #0a0a0c; --surface: #15171c; --surface-2: #1c1f26;
+            --line: rgba(245, 183, 43, 0.22); --line-strong: rgba(245, 183, 43, 0.6);
+            --text: #f3e9d2; --muted: #a8987a; --accent: #ffc83d; --accent-dark: #d9961a;
+            --ok: #8fe06a; --bad: #ff5a4d; --warn: #ffc83d;
             --glow: 0 0 14px rgba(245, 183, 43, 0.35);
-            --shadow: 0 10px 28px rgba(0, 0, 0, 0.6), 0 0 16px rgba(245, 183, 43, 0.12), inset 0 1px 0 rgba(255, 220, 140, 0.07);
+            --shadow: 0 10px 28px rgba(0,0,0,0.6), 0 0 16px rgba(245,183,43,0.12), inset 0 1px 0 rgba(255,220,140,0.07);
             --head: Oswald, "Bebas Neue", "Arial Narrow", "Roboto Condensed", Impact, sans-serif;
             --mono: Consolas, "SF Mono", Menlo, "Courier New", monospace;
         }
-
-        * {
-            box-sizing: border-box;
-        }
-
+        * { box-sizing: border-box; }
         body {
-            margin: 0;
-            padding: 12px 16px;
-            min-height: 100vh;
+            margin: 0; padding: 12px 16px; min-height: 100vh; color: var(--text);
+            font-family: "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif; font-size: 13px;
             background:
-                linear-gradient(112deg, transparent 12%, rgba(255, 190, 70, 0.10) 22%, transparent 34%),
-                linear-gradient(118deg, transparent 30%, rgba(255, 190, 70, 0.07) 38%, transparent 48%),
-                radial-gradient(900px 560px at 18% -8%, rgba(255, 180, 50, 0.30), transparent 62%),
-                radial-gradient(800px 500px at 100% 100%, rgba(217, 150, 26, 0.14), transparent 60%),
+                linear-gradient(112deg, transparent 12%, rgba(255,190,70,0.10) 22%, transparent 34%),
+                linear-gradient(118deg, transparent 30%, rgba(255,190,70,0.07) 38%, transparent 48%),
+                radial-gradient(900px 560px at 18% -8%, rgba(255,180,50,0.30), transparent 62%),
+                radial-gradient(800px 500px at 100% 100%, rgba(217,150,26,0.14), transparent 60%),
                 linear-gradient(180deg, #17181d 0%, #0e0f12 55%, #060607 100%);
             background-attachment: fixed;
-            color: var(--text);
-            font-family: "Segoe UI", system-ui, -apple-system, Roboto, Arial, sans-serif;
-            font-size: 13px;
         }
-
         h2 {
-            width: fit-content;
-            margin: 0 auto 12px;
-            padding: 5px 26px;
-            text-align: center;
-            font-family: var(--head);
-            font-size: 17px;
-            font-weight: 700;
-            letter-spacing: 0.2em;
-            text-transform: uppercase;
-            color: var(--accent);
-            text-shadow: 0 0 12px rgba(255, 200, 61, 0.65);
-            background: rgba(10, 10, 12, 0.7);
-            border: 1.5px solid var(--line-strong);
-            border-radius: 8px;
-            box-shadow: var(--glow), inset 0 0 14px rgba(245, 183, 43, 0.1);
+            width: fit-content; margin: 0 auto 12px; padding: 5px 26px; text-align: center;
+            font-family: var(--head); font-size: 17px; font-weight: 700; letter-spacing: 0.2em;
+            text-transform: uppercase; color: var(--accent); text-shadow: 0 0 12px rgba(255,200,61,0.65);
+            background: rgba(10,10,12,0.7); border: 1.5px solid var(--line-strong); border-radius: 8px;
+            box-shadow: var(--glow), inset 0 0 14px rgba(245,183,43,0.1);
         }
-
-        .layout {
-            display: grid;
-            grid-template-columns: 280px 1fr 370px;
-            gap: 14px;
-            height: calc(100vh - 68px);
-            min-height: 540px;
-        }
-
-        .col {
-            display: flex;
-            flex-direction: column;
-            min-width: 0;
-            min-height: 0;
-        }
-
+        .layout { display: grid; grid-template-columns: 280px 1fr 390px; gap: 14px; height: calc(100vh - 68px); min-height: 540px; }
+        .col { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
         .panel {
-            background: linear-gradient(165deg, rgba(30, 32, 40, 0.95), rgba(14, 15, 19, 0.97));
-            border: 1.5px solid var(--line-strong);
-            border-radius: 12px;
-            box-shadow: var(--shadow);
-            overflow: hidden;
+            background: linear-gradient(165deg, rgba(30,32,40,0.95), rgba(14,15,19,0.97));
+            border: 1.5px solid var(--line-strong); border-radius: 12px; box-shadow: var(--shadow); overflow: hidden;
         }
-
         .panel-head {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 8px;
-            padding: 9px 14px;
-            border-bottom: 1px solid var(--line);
-            font-family: var(--head);
-            font-size: 13px;
-            font-weight: 600;
-            letter-spacing: 0.14em;
-            text-transform: uppercase;
-            color: var(--accent);
-            text-shadow: 0 0 10px rgba(255, 200, 61, 0.45);
+            display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px;
+            padding: 9px 14px; border-bottom: 1px solid var(--line);
+            font-family: var(--head); font-size: 13px; font-weight: 600; letter-spacing: 0.14em;
+            text-transform: uppercase; color: var(--accent); text-shadow: 0 0 10px rgba(255,200,61,0.45);
         }
-
-        .panel-head > span:first-child {
-            flex: 1;
-        }
-
+        .panel-head > span:first-child { flex: 1; }
         .panel-head-tools {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            font-family: "Segoe UI", system-ui, sans-serif;
-            font-size: 11px;
-            font-weight: 400;
-            letter-spacing: 0.04em;
-            text-transform: none;
-            color: var(--muted);
-            text-shadow: none;
+            display: flex; align-items: center; gap: 6px; font-family: "Segoe UI", system-ui, sans-serif;
+            font-size: 11px; font-weight: 400; letter-spacing: 0.04em; text-transform: none; color: var(--muted); text-shadow: none;
         }
-
         .mini-btn {
-            padding: 3px 8px;
-            border-radius: 6px;
-            border: 1px solid var(--line-strong);
-            background: rgba(255, 200, 61, 0.1);
-            color: var(--accent);
-            font-family: var(--mono);
-            font-size: 11px;
-            cursor: pointer;
+            padding: 3px 8px; border-radius: 6px; border: 1px solid var(--line-strong);
+            background: rgba(255,200,61,0.1); color: var(--accent); font-family: var(--mono); font-size: 11px; cursor: pointer;
         }
-
-        .mini-btn:hover {
-            background: rgba(255, 200, 61, 0.22);
-        }
-
-        .mini-btn.danger {
-            border-color: rgba(255, 90, 77, 0.55);
-            background: rgba(255, 90, 77, 0.1);
-            color: #ff8a7d;
-        }
-
-        .mini-btn.danger:hover {
-            background: rgba(255, 90, 77, 0.25);
-        }
-
-        .row {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            gap: 10px;
-            padding: 7px 14px;
-            border-bottom: 1px solid var(--line);
-        }
-
-        .row:last-child {
-            border-bottom: none;
-        }
-
-        .row > span:first-child {
-            color: var(--muted);
-        }
-
-        .row > span:last-child {
-            text-align: right;
-            word-break: break-word;
-            font-variant-numeric: tabular-nums;
-        }
-
-        .badge {
-            display: inline-flex;
-            align-items: center;
-            gap: 7px;
-            font-size: 12px;
-            color: var(--muted);
-        }
-
-        .badge::before {
-            content: "";
-            flex: none;
-            width: 8px;
-            height: 8px;
-            border-radius: 50%;
-            background: var(--warn);
-            box-shadow: 0 0 8px var(--warn);
-        }
-
-        .badge[data-state="ok"] {
-            color: var(--text);
-        }
-
-        .badge[data-state="ok"]::before {
-            background: var(--ok);
-            box-shadow: 0 0 8px var(--ok);
-        }
-
-        .badge[data-state="bad"] {
-            color: var(--text);
-        }
-
-        .badge[data-state="bad"]::before {
-            background: var(--bad);
-            box-shadow: 0 0 8px var(--bad);
-        }
-
-        .dashboard {
-            flex: 1;
-            min-height: 0;
-            overflow-y: auto;
-        }
-
+        .mini-btn:hover { background: rgba(255,200,61,0.22); }
+        .mini-btn.danger { border-color: rgba(255,90,77,0.55); background: rgba(255,90,77,0.1); color: #ff8a7d; }
+        .mini-btn.danger:hover { background: rgba(255,90,77,0.25); }
+        .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 7px 14px; border-bottom: 1px solid var(--line); }
+        .row:last-child { border-bottom: none; }
+        .row > span:first-child { color: var(--muted); }
+        .row > span:last-child { text-align: right; word-break: break-word; font-variant-numeric: tabular-nums; }
+        .badge { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); }
+        .badge::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+        .badge[data-state="ok"] { color: var(--text); }
+        .badge[data-state="ok"]::before { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+        .badge[data-state="bad"] { color: var(--text); }
+        .badge[data-state="bad"]::before { background: var(--bad); box-shadow: 0 0 8px var(--bad); }
+        .dashboard { flex: 1; min-height: 0; overflow-y: auto; }
         .cmd {
-            margin: 10px 12px;
-            padding: 10px 0;
-            text-align: center;
-            font-family: var(--head);
-            font-size: 28px;
-            font-weight: 700;
-            letter-spacing: 0.16em;
-            text-transform: uppercase;
-            color: var(--accent);
-            text-shadow: 0 0 16px rgba(255, 200, 61, 0.7);
-            background: linear-gradient(160deg, #0c0c0f, #17140c);
-            border: 1.5px solid var(--line-strong);
-            border-radius: 10px;
-            box-shadow: var(--glow), inset 0 0 22px rgba(245, 183, 43, 0.1);
+            margin: 10px 12px; padding: 10px 0; text-align: center; font-family: var(--head);
+            font-size: 28px; font-weight: 700; letter-spacing: 0.16em; text-transform: uppercase;
+            color: var(--accent); text-shadow: 0 0 16px rgba(255,200,61,0.7);
+            background: linear-gradient(160deg, #0c0c0f, #17140c); border: 1.5px solid var(--line-strong);
+            border-radius: 10px; box-shadow: var(--glow), inset 0 0 22px rgba(245,183,43,0.1);
         }
-
         .cmd[data-state="stop"] {
-            color: var(--bad);
-            text-shadow: 0 0 16px rgba(255, 90, 77, 0.6);
-            border-color: rgba(255, 90, 77, 0.55);
-            box-shadow: 0 0 14px rgba(255, 90, 77, 0.25), inset 0 0 22px rgba(255, 90, 77, 0.08);
+            color: var(--bad); text-shadow: 0 0 16px rgba(255,90,77,0.6); border-color: rgba(255,90,77,0.55);
+            box-shadow: 0 0 14px rgba(255,90,77,0.25), inset 0 0 22px rgba(255,90,77,0.08);
         }
-
         .section-title {
-            padding: 10px 14px 5px;
-            font-family: var(--head);
-            font-size: 12px;
-            font-weight: 600;
-            letter-spacing: 0.14em;
-            text-transform: uppercase;
-            color: var(--accent);
-            border-top: 1px solid var(--line);
-            margin-top: 4px;
+            padding: 10px 14px 5px; font-family: var(--head); font-size: 12px; font-weight: 600;
+            letter-spacing: 0.14em; text-transform: uppercase; color: var(--accent);
+            border-top: 1px solid var(--line); margin-top: 4px;
         }
-
-        .muted {
-            padding: 4px 14px 12px;
-            color: var(--muted);
-            font-size: 12px;
-        }
-
-        .center {
-            align-items: center;
-            gap: 12px;
-            overflow-y: auto;
-        }
-
+        .muted { padding: 4px 14px 12px; color: var(--muted); font-size: 12px; }
+        .center { align-items: center; gap: 12px; overflow-y: auto; }
         .camera {
-            position: relative;
-            width: 100%;
-            max-width: 680px;
-            aspect-ratio: 4 / 3;
-            max-height: 48vh;
-            background: #000;
-            border: 1.5px solid var(--line-strong);
-            border-radius: 12px;
-            box-shadow: var(--shadow);
-            overflow: hidden;
-            flex: none;
+            position: relative; width: 100%; max-width: 680px; aspect-ratio: 4 / 3; max-height: 48vh;
+            background: #000; border: 1.5px solid var(--line-strong); border-radius: 12px;
+            box-shadow: var(--shadow); overflow: hidden; flex: none;
         }
-
-        .camera img,
-        .camera canvas {
-            width: 100%;
-            height: 100%;
-            object-fit: contain;
-            display: block;
-        }
-
+        .camera img, .camera canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
         .camera .tag {
-            position: absolute;
-            top: 10px;
-            left: 10px;
-            z-index: 3;
-            padding: 3px 10px;
-            border-radius: 6px;
-            font-family: var(--head);
-            font-size: 12px;
-            font-weight: 600;
-            letter-spacing: 0.14em;
-            color: var(--muted);
-            background: rgba(8, 8, 10, 0.85);
-            border: 1px solid var(--line);
+            position: absolute; top: 10px; left: 10px; z-index: 3; padding: 3px 10px; border-radius: 6px;
+            font-family: var(--head); font-size: 12px; font-weight: 600; letter-spacing: 0.14em;
+            color: var(--muted); background: rgba(8,8,10,0.85); border: 1px solid var(--line);
         }
-
-        .camera .tag[data-state="live"] {
-            color: var(--accent);
-            border-color: var(--line-strong);
-            text-shadow: 0 0 8px rgba(255, 200, 61, 0.6);
-            box-shadow: var(--glow);
-        }
-
-        .cam-bar {
-            position: absolute;
-            top: 10px;
-            right: 10px;
-            z-index: 3;
-            display: flex;
-            gap: 6px;
-            opacity: 0.85;
-            transition: opacity 0.15s;
-        }
-
-        .camera:hover .cam-bar {
-            opacity: 1;
-        }
-
-        .cam-bar button {
-            padding: 4px 8px;
-            border-radius: 6px;
-            border: 1px solid var(--line);
-            background: rgba(8, 8, 10, 0.86);
-            color: var(--text);
-            font-family: var(--mono);
-            font-size: 11px;
-            cursor: pointer;
-        }
-
-        .cam-bar button:hover,
-        .cam-bar button.active {
-            border-color: var(--accent);
-            color: var(--accent);
-        }
-
+        .camera .tag[data-state="live"] { color: var(--accent); border-color: var(--line-strong); text-shadow: 0 0 8px rgba(255,200,61,0.6); box-shadow: var(--glow); }
+        .cam-bar { position: absolute; top: 10px; right: 10px; z-index: 3; display: flex; gap: 6px; opacity: 0.85; transition: opacity 0.15s; }
+        .camera:hover .cam-bar { opacity: 1; }
+        .cam-bar button { padding: 4px 8px; border-radius: 6px; border: 1px solid var(--line); background: rgba(8,8,10,0.86); color: var(--text); font-family: var(--mono); font-size: 11px; cursor: pointer; }
+        .cam-bar button:hover, .cam-bar button.active { border-color: var(--accent); color: var(--accent); }
         .camera .overlay {
-            position: absolute;
-            inset: 0;
-            z-index: 2;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            padding: 10px;
-            text-align: center;
-            color: var(--muted);
-            background:
-                radial-gradient(circle at 50% 35%, rgba(255, 180, 50, 0.16), transparent 62%),
-                #060607;
+            position: absolute; inset: 0; z-index: 2; display: flex; align-items: center; justify-content: center;
+            padding: 10px; text-align: center; color: var(--muted);
+            background: radial-gradient(circle at 50% 35%, rgba(255,180,50,0.16), transparent 62%), #060607;
         }
-
-        .controls {
-            display: grid;
-            grid-template-columns: repeat(3, 1fr);
-            gap: 10px;
-            width: 100%;
-            max-width: 360px;
-            flex: none;
-        }
-
+        .controls { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; width: 100%; max-width: 360px; flex: none; }
         .controls button {
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            justify-content: center;
-            gap: 4px;
-            padding: 10px 4px;
-            font-family: var(--head);
-            font-size: 13px;
-            font-weight: 600;
-            letter-spacing: 0.14em;
-            color: var(--accent);
-            background: linear-gradient(165deg, #1d1f27, #0f1013);
-            border: 1.5px solid var(--line-strong);
-            border-radius: 10px;
-            box-shadow: 0 6px 14px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 220, 140, 0.08);
-            cursor: pointer;
-            touch-action: none;
-            user-select: none;
-            -webkit-user-select: none;
+            display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
+            padding: 10px 4px; font-family: var(--head); font-size: 13px; font-weight: 600; letter-spacing: 0.14em;
+            color: var(--accent); background: linear-gradient(165deg, #1d1f27, #0f1013);
+            border: 1.5px solid var(--line-strong); border-radius: 10px;
+            box-shadow: 0 6px 14px rgba(0,0,0,0.55), inset 0 1px 0 rgba(255,220,140,0.08);
+            cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none;
             transition: background 0.15s, border-color 0.15s, box-shadow 0.15s, color 0.15s, transform 0.1s;
         }
-
-        .controls button svg {
-            width: 16px;
-            height: 16px;
-            fill: currentColor;
-            filter: drop-shadow(0 0 5px rgba(255, 200, 61, 0.6));
+        .controls button svg { width: 16px; height: 16px; fill: currentColor; filter: drop-shadow(0 0 5px rgba(255,200,61,0.6)); }
+        .controls button:hover { border-color: var(--accent); box-shadow: 0 6px 16px rgba(0,0,0,0.6), 0 0 16px rgba(245,183,43,0.4); }
+        .controls button:active, .controls button.active {
+            background: linear-gradient(165deg, #ffd45a, #d9961a); border-color: #ffe08a; color: #1a1204;
+            box-shadow: 0 0 22px rgba(255,190,50,0.65); transform: translateY(1px);
         }
-
-        .controls button:hover {
-            border-color: var(--accent);
-            box-shadow: 0 6px 16px rgba(0, 0, 0, 0.6), 0 0 16px rgba(245, 183, 43, 0.4);
-        }
-
-        .controls button:active,
-        .controls button.active {
-            background: linear-gradient(165deg, #ffd45a, #d9961a);
-            border-color: #ffe08a;
-            color: #1a1204;
-            box-shadow: 0 0 22px rgba(255, 190, 50, 0.65);
-            transform: translateY(1px);
-        }
-
-        .controls button:active svg,
-        .controls button.active svg {
-            filter: none;
-        }
-
-        .controls button.stop {
-            background: linear-gradient(165deg, #2a1411, #140908);
-            border-color: rgba(255, 90, 77, 0.55);
-            color: #ff8a7d;
-        }
-
-        .controls button.stop:hover {
-            border-color: var(--bad);
-        }
-
-        .controls button.stop:active,
-        .controls button.stop.active {
-            background: linear-gradient(165deg, #ff7a6b, #d63a2c);
-            border-color: #ffb0a6;
-            color: #fff;
-        }
-
-        /* Khung Camera ANR / PSRAM Store-and-Forward */
-        .offline-panel {
-            width: 100%;
-            max-width: 680px;
-            flex: none;
-        }
-
-        .offline-body {
-            padding: 8px 12px 10px;
-            display: flex;
-            flex-direction: column;
-            gap: 8px;
-        }
-
-        .offline-meta {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 8px;
-            font-size: 12px;
-            color: var(--muted);
-            font-family: var(--mono);
-            flex-wrap: wrap;
-        }
-
-        .offline-thumbs {
-            display: flex;
-            gap: 6px;
-            overflow-x: auto;
-            padding-bottom: 2px;
-        }
-
-        .offline-thumbs img {
-            width: 68px;
-            height: 51px;
-            object-fit: cover;
-            border-radius: 6px;
-            border: 1px solid var(--line-strong);
-            cursor: pointer;
-            flex: none;
-            background: #000;
-        }
-
-        .offline-thumbs img:hover {
-            border-color: var(--accent);
-            box-shadow: var(--glow);
-        }
-
-        .offline-empty {
-            font-size: 12px;
-            color: var(--muted);
-        }
-
-        /* Modal xem kho ảnh mất sóng */
-        .modal-bg {
-            position: fixed;
-            inset: 0;
-            z-index: 50;
-            background: rgba(0, 0, 0, 0.82);
-            display: none;
-            align-items: center;
-            justify-content: center;
-            padding: 20px;
-        }
-
-        .modal-bg.open {
-            display: flex;
-        }
-
-        .modal-card {
-            width: 100%;
-            max-width: 920px;
-            max-height: 86vh;
-            display: flex;
-            flex-direction: column;
-        }
-
-        .gallery-grid {
-            padding: 14px;
-            overflow-y: auto;
-            display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
-            gap: 10px;
-        }
-
-        .gallery-item {
-            background: #0b0c0f;
-            border: 1px solid var(--line);
-            border-radius: 8px;
-            overflow: hidden;
-            text-decoration: none;
-            color: var(--text);
-        }
-
-        .gallery-item:hover {
-            border-color: var(--accent);
-        }
-
-        .gallery-item img {
-            width: 100%;
-            aspect-ratio: 4 / 3;
-            object-fit: cover;
-            display: block;
-        }
-
-        .gallery-cap {
-            padding: 5px 7px;
-            font-family: var(--mono);
-            font-size: 10px;
-            color: var(--muted);
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-        }
-
-        .chart-panel {
-            flex: 1;
-            min-height: 0;
-            display: flex;
-            flex-direction: column;
-        }
-
-        .charts {
-            flex: 1;
-            min-height: 0;
-            overflow-y: auto;
-            padding: 10px;
-            display: flex;
-            flex-direction: column;
-            gap: 10px;
-        }
-
-        .sensor-live {
-            flex: none;
-            background: linear-gradient(165deg, #0d0e11, #08080a);
-            border: 1px solid var(--line-strong);
-            border-radius: 10px;
-            padding: 8px 10px;
-        }
-
-        .sensor-grid {
-            display: grid;
-            grid-template-columns: 1fr 1fr;
-            gap: 8px;
-            margin-bottom: 6px;
-        }
-
-        .sensor-box {
-            background: rgba(255, 200, 61, 0.04);
-            border: 1px solid var(--line);
-            border-radius: 8px;
-            padding: 6px 8px;
-        }
-
-        .sensor-lbl {
-            font-size: 10px;
-            color: var(--muted);
-            text-transform: uppercase;
-            letter-spacing: 0.06em;
-        }
-
-        .sensor-val {
-            font-family: var(--mono);
-            font-size: 18px;
-            font-weight: 700;
-            color: var(--accent);
-            margin-top: 2px;
-        }
-
-        .sensor-val.rear {
-            color: #ff7a3d;
-        }
-
-        .mpu-strip {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            gap: 8px;
-            padding: 5px 8px;
-            margin-bottom: 6px;
-            border-radius: 6px;
-            background: rgba(108, 196, 240, 0.06);
-            border: 1px solid var(--line);
-            font-family: var(--mono);
-            font-size: 11px;
-            color: var(--text);
-        }
-
-        .sensor-foot {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            font-size: 11px;
-            color: var(--muted);
-        }
-
-        .sensor-pill {
-            flex: none;
-            padding: 2px 8px;
-            border-radius: 999px;
-            font-family: var(--head);
-            font-size: 11px;
-            letter-spacing: 0.08em;
-            background: rgba(255, 200, 61, 0.14);
-            color: var(--warn);
-            border: 1px solid var(--line-strong);
-        }
-
-        .sensor-pill[data-level="ok"] {
-            background: rgba(143, 224, 106, 0.14);
-            color: var(--ok);
-            border-color: rgba(143, 224, 106, 0.5);
-        }
-
-        .sensor-pill[data-level="bad"] {
-            background: rgba(255, 90, 77, 0.16);
-            color: var(--bad);
-            border-color: rgba(255, 90, 77, 0.6);
-        }
-
-        .record-eval {
-            margin-top: 8px;
-            padding: 8px 10px;
-            border: 1px solid var(--line);
-            border-radius: 8px;
-            background: rgba(108, 196, 240, 0.05);
-            font-size: 11px;
-            line-height: 1.5;
-        }
-
-        .record-eval a {
-            color: var(--accent);
-            display: block;
-            margin-top: 4px;
-        }
-
-        .chart-card {
-            flex: none;
-            background: linear-gradient(165deg, #0d0e11, #08080a);
-            border: 1px solid var(--line);
-            border-radius: 10px;
-            box-shadow: inset 0 0 18px rgba(245, 183, 43, 0.04);
-        }
-
-        .chart-head {
-            display: flex;
-            justify-content: space-between;
-            align-items: baseline;
-            gap: 8px;
-            padding: 7px 10px 0;
-            font-size: 11px;
-            color: var(--muted);
-        }
-
-        .chart-head > span:first-child {
-            font-family: var(--head);
-            font-size: 12px;
-            letter-spacing: 0.06em;
-            color: var(--text);
-        }
-
-        .chart-canvas {
-            display: block;
-            width: 100%;
-            height: 98px;
-        }
-
-        .chart-canvas.tall {
-            height: 124px;
-        }
-
-        .legend {
-            display: flex;
-            gap: 8px;
-            font-family: var(--mono);
-            font-size: 11px;
-        }
-
-        .legend b {
-            font-weight: 400;
-        }
-
-        ::-webkit-scrollbar {
-            width: 7px;
-            height: 7px;
-        }
-
-        ::-webkit-scrollbar-track {
-            background: transparent;
-        }
-
-        ::-webkit-scrollbar-thumb {
-            background: rgba(245, 183, 43, 0.28);
-            border-radius: 4px;
-        }
-
-        ::-webkit-scrollbar-thumb:hover {
-            background: rgba(245, 183, 43, 0.55);
-        }
-
+        .controls button:active svg, .controls button.active svg { filter: none; }
+        .controls button.stop { background: linear-gradient(165deg, #2a1411, #140908); border-color: rgba(255,90,77,0.55); color: #ff8a7d; }
+        .controls button.stop:hover { border-color: var(--bad); }
+        .controls button.stop:active, .controls button.stop.active { background: linear-gradient(165deg, #ff7a6b, #d63a2c); border-color: #ffb0a6; color: #fff; }
+        .offline-panel { width: 100%; max-width: 680px; flex: none; }
+        .offline-body { padding: 8px 12px 10px; display: flex; flex-direction: column; gap: 8px; }
+        .offline-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); font-family: var(--mono); flex-wrap: wrap; }
+        .offline-thumbs { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
+        .offline-thumbs img { width: 68px; height: 51px; object-fit: cover; border-radius: 6px; border: 1px solid var(--line-strong); cursor: pointer; flex: none; background: #000; }
+        .offline-thumbs img:hover { border-color: var(--accent); box-shadow: var(--glow); }
+        .offline-empty { font-size: 12px; color: var(--muted); }
+        .modal-bg { position: fixed; inset: 0; z-index: 50; background: rgba(0,0,0,0.82); display: none; align-items: center; justify-content: center; padding: 20px; }
+        .modal-bg.open { display: flex; }
+        .modal-card { width: 100%; max-width: 920px; max-height: 86vh; display: flex; flex-direction: column; }
+        .gallery-grid { padding: 14px; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
+        .gallery-item { background: #0b0c0f; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; text-decoration: none; color: var(--text); }
+        .gallery-item:hover { border-color: var(--accent); }
+        .gallery-item img { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; display: block; }
+        .gallery-cap { padding: 5px 7px; font-family: var(--mono); font-size: 10px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .chart-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+        .charts { flex: 1; min-height: 0; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 10px; }
+        .sensor-live { flex: none; background: linear-gradient(165deg, #0d0e11, #08080a); border: 1px solid var(--line-strong); border-radius: 10px; padding: 8px 10px; }
+        .sensor-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 6px; }
+        .sensor-box { background: rgba(255,200,61,0.04); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
+        .sensor-lbl { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+        .sensor-val { font-family: var(--mono); font-size: 18px; font-weight: 700; color: var(--accent); margin-top: 2px; }
+        .sensor-val.rear { color: #ff7a3d; }
+        .mpu-strip { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 5px 8px; margin-bottom: 6px; border-radius: 6px; background: rgba(108,196,240,0.06); border: 1px solid var(--line); font-family: var(--mono); font-size: 11px; color: var(--text); }
+        .sensor-foot { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); margin-top: 4px; }
+        .sensor-pill { flex: none; padding: 2px 8px; border-radius: 999px; font-family: var(--head); font-size: 11px; letter-spacing: 0.08em; background: rgba(255,200,61,0.14); color: var(--warn); border: 1px solid var(--line-strong); }
+        .sensor-pill[data-level="ok"] { background: rgba(143,224,106,0.14); color: var(--ok); border-color: rgba(143,224,106,0.5); }
+        .sensor-pill[data-level="bad"] { background: rgba(255,90,77,0.16); color: var(--bad); border-color: rgba(255,90,77,0.6); }
+        .record-eval { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: rgba(108,196,240,0.05); font-size: 11px; line-height: 1.5; }
+        .record-eval a { color: var(--accent); display: block; margin-top: 4px; }
+        .chart-card { flex: none; background: linear-gradient(165deg, #0d0e11, #08080a); border: 1px solid var(--line); border-radius: 10px; box-shadow: inset 0 0 18px rgba(245,183,43,0.04); }
+        .chart-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; padding: 7px 10px 0; font-size: 11px; color: var(--muted); }
+        .chart-head > span:first-child { font-family: var(--head); font-size: 12px; letter-spacing: 0.06em; color: var(--text); }
+        .chart-canvas { display: block; width: 100%; height: 98px; }
+        .chart-canvas.tall { height: 124px; }
+        .legend { display: flex; gap: 8px; font-family: var(--mono); font-size: 11px; }
+        .legend b { font-weight: 400; }
+        ::-webkit-scrollbar { width: 7px; height: 7px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: rgba(245,183,43,0.28); border-radius: 4px; }
+        ::-webkit-scrollbar-thumb:hover { background: rgba(245,183,43,0.55); }
         @media (max-width: 1050px) {
-            .layout {
-                grid-template-columns: 1fr;
-                height: auto;
-            }
-            .dashboard, .chart-panel, .charts {
-                flex: none;
-            }
+            .layout { grid-template-columns: 1fr; height: auto; }
+            .dashboard, .chart-panel, .charts { flex: none; }
         }
     </style>
 </head>
-
 <body>
-
     <h2>ESP32 CAR</h2>
-
     <div class="layout">
-
         <!-- ===== TRÁI: DASHBOARD ===== -->
         <div class="col left">
             <div class="panel dashboard">
                 <div class="panel-head">Dashboard</div>
-
                 <div class="cmd" id="dashCmd" data-state="stop">dung</div>
-
                 <div class="row"><span>Nguồn lệnh</span><span id="dashSource">-</span></div>
                 <div class="row"><span>Số lệnh đã gửi</span><span id="dashCount">0</span></div>
                 <div class="row"><span>Lệnh gần nhất</span><span id="dashTime">-</span></div>
                 <div class="row"><span>Giao diện</span><span class="badge" id="uiStatus" data-state="idle">Đang kết nối...</span></div>
                 <div class="row"><span>ESP32</span><span class="badge" id="dashEsp" data-state="idle">Chưa kết nối</span></div>
                 <div class="row"><span>Controller</span><span class="badge" id="dashController" data-state="idle">Chưa kết nối</span></div>
-
                 <div class="section-title">Dữ liệu từ ESP32</div>
                 <div id="telemetry" class="muted">Chưa nhận dữ liệu</div>
             </div>
@@ -1289,25 +728,13 @@ HTML = r"""
 
             <div class="controls">
                 <div></div>
-                <button type="button" data-command="len" data-key="len">
-                    <svg viewBox="0 0 24 24"><path d="M12 6l8 12H4z"/></svg>LÊN
-                </button>
+                <button type="button" data-command="len" data-key="len"><svg viewBox="0 0 24 24"><path d="M12 6l8 12H4z"/></svg>LÊN</button>
                 <div></div>
-
-                <button type="button" data-command="trai" data-key="trai">
-                    <svg viewBox="0 0 24 24"><path d="M6 12l12-8v16z"/></svg>TRÁI
-                </button>
-                <button type="button" class="stop" data-key="dung" onclick="sendCommand('dung')">
-                    <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></svg>DỪNG
-                </button>
-                <button type="button" data-command="phai" data-key="phai">
-                    <svg viewBox="0 0 24 24"><path d="M18 12L6 20V4z"/></svg>PHẢI
-                </button>
-
+                <button type="button" data-command="trai" data-key="trai"><svg viewBox="0 0 24 24"><path d="M6 12l12-8v16z"/></svg>TRÁI</button>
+                <button type="button" class="stop" data-key="dung" onclick="sendCommand('dung')"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></svg>DỪNG</button>
+                <button type="button" data-command="phai" data-key="phai"><svg viewBox="0 0 24 24"><path d="M18 12L6 20V4z"/></svg>PHẢI</button>
                 <div></div>
-                <button type="button" data-command="xuong" data-key="xuong">
-                    <svg viewBox="0 0 24 24"><path d="M12 18L4 6h16z"/></svg>XUỐNG
-                </button>
+                <button type="button" data-command="xuong" data-key="xuong"><svg viewBox="0 0 24 24"><path d="M12 18L4 6h16z"/></svg>XUỐNG</button>
                 <div></div>
             </div>
 
@@ -1332,17 +759,18 @@ HTML = r"""
             </div>
         </div>
 
-        <!-- ===== PHẢI: CẢM BIẾN & BIỂU ĐỒ ===== -->
+        <!-- ===== PHẢI: CẢM BIẾN, ML & BIỂU ĐỒ ===== -->
         <div class="col right">
             <div class="panel chart-panel">
                 <div class="panel-head">
                     <span>Cảm biến &amp; Biểu đồ</span>
                     <div class="panel-head-tools">
-                        <span id="chartWindow">60s</span>
-                        <button type="button" class="mini-btn" onclick="toggleRecord(this)">Ghi CSV</button>
+                        <span id="sampleCountBadge" style="font-family:var(--mono);color:var(--accent);">0 mẫu</span>
+                        <button type="button" class="mini-btn" onclick="toggleRecord(this)" title="Ghi CSV vào Client/logs và tự chấm model ML V2">Ghi CSV</button>
+                        <button type="button" class="mini-btn" onclick="exportSamplesCSV()" title="Tải CSV 25Hz đầy đủ 19 cột từ bộ đệm trình duyệt">Xuất CSV</button>
+                        <button type="button" class="mini-btn danger" onclick="clearSampleBuffer()" title="Xóa bộ đệm mẫu trên trình duyệt">Xóa</button>
                     </div>
                 </div>
-
                 <div class="charts" id="charts">
                     <div class="sensor-live">
                         <div class="sensor-grid">
@@ -1369,7 +797,6 @@ HTML = r"""
                 </div>
             </div>
         </div>
-
     </div>
 
     <!-- Modal Kho ảnh mất sóng -->
@@ -1398,6 +825,7 @@ HTML = r"""
     const dashEsp = document.getElementById("dashEsp");
     const dashController = document.getElementById("dashController");
     const telemetryElement = document.getElementById("telemetry");
+    const sampleCountBadge = document.getElementById("sampleCountBadge");
 
     const liveFront = document.getElementById("liveFront");
     const liveBack = document.getElementById("liveBack");
@@ -1427,24 +855,24 @@ HTML = r"""
     let commandCount = 0;
     let pyControllerConnected = false;
     const telemetry = {};
+
     const sampleBuffer = [];
-    const MAX_SAMPLE_BUFFER = 600;
+    const MAX_SAMPLE_BUFFER = 15000;
+    let currentCmdState = "dung";
+    let lastEspSampleTick = null;
+    let lastImuBatchAt = 0;
 
     const RESERVED_KEYS = [
         "status", "controller", "active_cmd", "source",
-        "sensor_level", "sensor_status", "mpu_ok", "cam_offline", "ml"
+        "sensor_level", "sensor_status", "mpu_ok", "cam_offline",
+        "ml", "imu_batch", "cmd", "auto", "t"
     ];
 
     function setBadge(element, text) {
         element.textContent = text;
         let state = "idle";
         if (text.startsWith("Đã kết nối")) state = "ok";
-        else if (
-            text.startsWith("Mất") ||
-            text.startsWith("Lỗi") ||
-            text.startsWith("Thiếu") ||
-            text.startsWith("Đã ngắt")
-        ) state = "bad";
+        else if (text.startsWith("Mất") || text.startsWith("Lỗi") || text.startsWith("Thiếu") || text.startsWith("Đã ngắt")) state = "bad";
         element.dataset.state = state;
     }
 
@@ -1453,11 +881,43 @@ HTML = r"""
     }
 
     function highlightKey(command) {
-        document.querySelectorAll(".controls button[data-key]").forEach((button) => {
-            button.classList.toggle("active", button.dataset.key === command);
+        document.querySelectorAll(".controls button[data-key]").forEach((btn) => {
+            btn.classList.toggle("active", btn.dataset.key === command);
         });
     }
 
+    function updateSampleCounter() {
+        sampleCountBadge.textContent = sampleBuffer.length + " mẫu";
+    }
+
+    function clearSampleBuffer() {
+        sampleBuffer.length = 0;
+        lastEspSampleTick = null;
+        updateSampleCounter();
+    }
+
+    function exportSamplesCSV() {
+        if (sampleBuffer.length === 0) {
+            alert("Chưa có mẫu dữ liệu nào để xuất CSV!");
+            return;
+        }
+        const header = "sample,ts_ms,t_esp_ms,cmd,auto,rssi,front_cm,rear_cm,ax,ay,az,gx,gy,gz,pitch,roll,a_mag,g_mag,temp";
+        const rows = sampleBuffer.map((r, i) => [
+            i + 1, r.ts_ms, r.t_esp_ms ?? "", r.cmd ?? "dung", r.auto ?? 0,
+            r.rssi ?? "", r.front ?? "", r.back ?? "",
+            r.ax ?? "", r.ay ?? "", r.az ?? "",
+            r.gx ?? "", r.gy ?? "", r.gz ?? "",
+            r.pitch ?? "", r.roll ?? "", r.a_mag ?? "", r.g_mag ?? "", r.temp ?? ""
+        ].join(","));
+        const blob = new Blob([[header].concat(rows).join("\n")], { type: "text/csv;charset=utf-8;" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "esp32_car_samples_" + Date.now() + ".csv";
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+
+    // ===== GHI CSV & ĐÁNH GIÁ MODEL ML V2 (SERVER-SIDE) =====
     let recording = false;
     async function toggleRecord(btn) {
         let url = "/api/record";
@@ -1521,29 +981,16 @@ HTML = r"""
         }
     }
 
-    // ==========================================
-    // CAMERA OFFLINE (PSRAM STORE-AND-FORWARD)
-    // ==========================================
+    // ===== CAMERA OFFLINE (PSRAM STORE-AND-FORWARD) =====
     function renderOfflineState(st) {
         if (!st) return;
-        if (st.syncing) {
-            camOfflinePill.textContent = "ĐANG TẢI VỀ";
-            camOfflinePill.dataset.level = "warn";
-        } else if (st.online) {
-            camOfflinePill.textContent = "SẴN SÀNG";
-            camOfflinePill.dataset.level = "ok";
-        } else {
-            camOfflinePill.textContent = "MẤT SÓNG CAM";
-            camOfflinePill.dataset.level = "bad";
-        }
-
+        if (st.syncing) { camOfflinePill.textContent = "ĐANG TẢI VỀ"; camOfflinePill.dataset.level = "warn"; }
+        else if (st.online) { camOfflinePill.textContent = "SẴN SÀNG"; camOfflinePill.dataset.level = "ok"; }
+        else { camOfflinePill.textContent = "MẤT SÓNG CAM"; camOfflinePill.dataset.level = "bad"; }
         const psramStr = st.free_psram_kb ? (" | Free PSRAM: " + st.free_psram_kb + " KB") : "";
         camOfflineMeta.textContent = (st.last_msg || "") + psramStr;
         camOfflineCount.textContent = "Đệm: " + (st.buffered || 0) + " | Đã lưu: " + (st.total_saved || 0);
-
-        if (Array.isArray(st.recent)) {
-            renderOfflineThumbs(st.recent);
-        }
+        if (Array.isArray(st.recent)) renderOfflineThumbs(st.recent);
     }
 
     function renderOfflineThumbs(list) {
@@ -1554,8 +1001,7 @@ HTML = r"""
         camOfflineThumbs.innerHTML = "";
         list.slice(0, 10).forEach((item) => {
             const img = document.createElement("img");
-            img.src = item.url;
-            img.title = item.name;
+            img.src = item.url; img.title = item.name;
             img.onclick = () => window.open(item.url, "_blank");
             camOfflineThumbs.appendChild(img);
         });
@@ -1563,12 +1009,10 @@ HTML = r"""
 
     async function loadOfflineGallery() {
         try {
-            const res = await fetch("/api/offline/recent");
-            const data = await res.json();
+            const data = await (await fetch("/api/offline/recent")).json();
             const items = data.items || [];
             renderOfflineThumbs(items);
             camOfflineCount.textContent = "Đệm: " + (data.buffered || 0) + " | Đã lưu: " + (data.total_saved || items.length);
-
             if (items.length === 0) {
                 offlineGallery.innerHTML = '<div class="muted">Thư mục offline_captures chưa có ảnh nào.</div>';
                 return;
@@ -1576,52 +1020,36 @@ HTML = r"""
             offlineGallery.innerHTML = "";
             items.forEach((item) => {
                 const a = document.createElement("a");
-                a.className = "gallery-item";
-                a.href = item.url;
-                a.target = "_blank";
+                a.className = "gallery-item"; a.href = item.url; a.target = "_blank";
                 a.innerHTML = '<img src="' + item.url + '" loading="lazy"><div class="gallery-cap">' + item.day + " / " + item.name + "</div>";
                 offlineGallery.appendChild(a);
             });
-        } catch (e) {
+        } catch (_) {
             offlineGallery.innerHTML = '<div class="muted">Không tải được danh sách ảnh.</div>';
         }
     }
 
-    function openOfflineGallery() {
-        offlineModal.classList.add("open");
-        loadOfflineGallery();
-    }
-
-    function closeOfflineGallery() {
-        offlineModal.classList.remove("open");
-    }
-
+    function openOfflineGallery() { offlineModal.classList.add("open"); loadOfflineGallery(); }
+    function closeOfflineGallery() { offlineModal.classList.remove("open"); }
     async function clearCamPsram() {
         if (!confirm("Xóa sạch toàn bộ ảnh đang lưu tạm trong PSRAM của ESP32-S3-CAM?")) return;
-        try {
-            await fetch("/api/offline/clear", { method: "POST" });
-        } catch (_) {}
+        try { await fetch("/api/offline/clear", { method: "POST" }); } catch (_) {}
     }
 
-    // ==========================================
-    // BIỂU ĐỒ CANVAS
-    // ==========================================
+    // ===== BIỂU ĐỒ CANVAS (MỐC CẢNH BÁO 35 CM) =====
     const WINDOW_MS = 60 * 1000;
     const PALETTE = ["#ffc83d", "#ff7a3d", "#f3e9d2", "#8fe06a", "#ff5a4d", "#6cc4f0"];
     const PAD = { l: 46, r: 10, t: 8, b: 18 };
-    const DISTANCE_CHART_MAX_CM = 60;
-    const DISTANCE_ALERT_CM = 12;
+    const DISTANCE_CHART_MAX_CM = 100;
+    const DISTANCE_ALERT_CM = 35;
     const DISTANCE_ALERT_COLOR = "#ff5a4d";
-
     const chartsElement = document.getElementById("charts");
 
     function prepareCanvas(canvas) {
         const dpr = window.devicePixelRatio || 1;
-        const w = canvas.clientWidth;
-        const h = canvas.clientHeight;
+        const w = canvas.clientWidth, h = canvas.clientHeight;
         if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-            canvas.width = Math.round(w * dpr);
-            canvas.height = Math.round(h * dpr);
+            canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
         }
         const ctx = canvas.getContext("2d");
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -1633,29 +1061,17 @@ HTML = r"""
     function drawTimeAxis(ctx, w, h) {
         const plotW = w - PAD.l - PAD.r;
         const marks = [{ f: 0, label: "-60s" }, { f: 0.5, label: "-30s" }, { f: 1, label: "0s" }];
-        ctx.strokeStyle = "rgba(245, 183, 43, 0.12)";
-        ctx.fillStyle = "#a8987a";
-        ctx.lineWidth = 1;
-        ctx.textBaseline = "alphabetic";
+        ctx.strokeStyle = "rgba(245,183,43,0.12)"; ctx.fillStyle = "#a8987a"; ctx.lineWidth = 1; ctx.textBaseline = "alphabetic";
         marks.forEach((m) => {
             const x = Math.round(PAD.l + plotW * m.f) + 0.5;
-            ctx.beginPath();
-            ctx.moveTo(x, PAD.t);
-            ctx.lineTo(x, h - PAD.b);
-            ctx.stroke();
+            ctx.beginPath(); ctx.moveTo(x, PAD.t); ctx.lineTo(x, h - PAD.b); ctx.stroke();
             ctx.textAlign = m.f === 0 ? "left" : (m.f === 1 ? "right" : "center");
             ctx.fillText(m.label, x, h - 5);
         });
     }
 
-    function timeToX(t, now, w) {
-        return PAD.l + (t - (now - WINDOW_MS)) / WINDOW_MS * (w - PAD.l - PAD.r);
-    }
-
-    function formatNumber(v) {
-        if (Number.isInteger(v)) return String(v);
-        return Math.abs(v) >= 100 ? v.toFixed(1) : v.toFixed(2);
-    }
+    function timeToX(t, now, w) { return PAD.l + (t - (now - WINDOW_MS)) / WINDOW_MS * (w - PAD.l - PAD.r); }
+    function formatNumber(v) { return Number.isInteger(v) ? String(v) : (Math.abs(v) >= 100 ? v.toFixed(1) : v.toFixed(2)); }
 
     const CHART_DEFS = [
         { id: "dist", title: "Khoảng cách Trước & Sau", unit: "cm", min: 0, max: DISTANCE_CHART_MAX_CM, tall: true,
@@ -1676,35 +1092,19 @@ HTML = r"""
     const seriesCharts = {};
 
     function buildChart(def) {
-        const card = document.createElement("div");
-        card.className = "chart-card";
-
-        const head = document.createElement("div");
-        head.className = "chart-head";
-
-        const title = document.createElement("span");
-        title.textContent = def.unit ? def.title + " (" + def.unit + ")" : def.title;
-
-        const legend = document.createElement("span");
-        legend.className = "legend";
-
-        const canvas = document.createElement("canvas");
-        canvas.className = def.tall ? "chart-canvas tall" : "chart-canvas";
-
-        head.appendChild(title);
-        head.appendChild(legend);
-        card.appendChild(head);
-        card.appendChild(canvas);
+        const card = document.createElement("div"); card.className = "chart-card";
+        const head = document.createElement("div"); head.className = "chart-head";
+        const title = document.createElement("span"); title.textContent = def.unit ? def.title + " (" + def.unit + ")" : def.title;
+        const legend = document.createElement("span"); legend.className = "legend";
+        const canvas = document.createElement("canvas"); canvas.className = def.tall ? "chart-canvas tall" : "chart-canvas";
+        head.appendChild(title); head.appendChild(legend); card.appendChild(head); card.appendChild(canvas);
         chartsElement.appendChild(card);
 
         const chart = { def, canvas, series: [] };
         def.series.forEach((s, i) => {
             const color = PALETTE[i % PALETTE.length];
-            const label = document.createElement("b");
-            label.style.color = color;
-            label.textContent = s.label + " -";
+            const label = document.createElement("b"); label.style.color = color; label.textContent = s.label + " -";
             legend.appendChild(label);
-
             const item = { key: s.key, label: s.label, color, points: [], currentValue: null, labelEl: label };
             chart.series.push(item);
             keyIndex[s.key] = { chart, series: item };
@@ -1716,146 +1116,88 @@ HTML = r"""
 
     function drawSeriesChart(chart) {
         const { ctx, w, h } = prepareCanvas(chart.canvas);
-        const now = Date.now();
-        const t0 = now - WINDOW_MS;
-        const plotH = h - PAD.t - PAD.b;
-        const def = chart.def;
+        const now = Date.now(), t0 = now - WINDOW_MS, plotH = h - PAD.t - PAD.b, def = chart.def;
 
         if (def.id === "dist") {
             const plotW = w - PAD.l - PAD.r;
-            const ticks = [0, DISTANCE_ALERT_CM, DISTANCE_CHART_MAX_CM / 2, DISTANCE_CHART_MAX_CM];
+            const ticks = [0, DISTANCE_ALERT_CM, 70, DISTANCE_CHART_MAX_CM];
             const distanceToY = (d) => PAD.t + plotH * d / DISTANCE_CHART_MAX_CM;
-
-            ctx.textAlign = "right";
-            ctx.textBaseline = "middle";
+            ctx.textAlign = "right"; ctx.textBaseline = "middle";
             ticks.forEach((d) => {
                 const y = Math.round(distanceToY(d)) + 0.5;
-                ctx.strokeStyle = d === DISTANCE_ALERT_CM ? "rgba(255, 90, 77, 0.35)" : "rgba(245, 183, 43, 0.12)";
-                ctx.beginPath();
-                ctx.moveTo(PAD.l, y);
-                ctx.lineTo(w - PAD.r, y);
-                ctx.stroke();
+                ctx.strokeStyle = d === DISTANCE_ALERT_CM ? "rgba(255,90,77,0.35)" : "rgba(245,183,43,0.12)";
+                ctx.beginPath(); ctx.moveTo(PAD.l, y); ctx.lineTo(w - PAD.r, y); ctx.stroke();
                 ctx.fillStyle = d === DISTANCE_ALERT_CM ? "#ff8a7d" : "#a8987a";
                 ctx.fillText(d + " cm", PAD.l - 6, y);
             });
-
-            ctx.save();
-            ctx.beginPath();
-            ctx.rect(PAD.l, PAD.t, plotW, plotH);
-            ctx.clip();
-
+            ctx.save(); ctx.beginPath(); ctx.rect(PAD.l, PAD.t, plotW, plotH); ctx.clip();
             chart.series.forEach((s, index) => {
-                const distance = s.currentValue;
-                if (typeof distance !== "number" || distance <= 0 || distance >= DISTANCE_CHART_MAX_CM) return;
-                const slotWidth = plotW / chart.series.length;
-                const barWidth = Math.min(54, slotWidth * 0.52);
-                const centerX = PAD.l + slotWidth * (index + 0.5);
-                const barHeight = plotH * (1 - distance / DISTANCE_CHART_MAX_CM);
-                const y = PAD.t + plotH - barHeight;
-                const color = distance < DISTANCE_ALERT_CM ? DISTANCE_ALERT_COLOR : s.color;
-                ctx.fillStyle = color;
-                ctx.shadowColor = color;
-                ctx.shadowBlur = 8;
-                ctx.fillRect(centerX - barWidth / 2, y, barWidth, barHeight);
+                const d = s.currentValue;
+                if (typeof d !== "number" || d <= 0 || d >= DISTANCE_CHART_MAX_CM) return;
+                const slotW = plotW / chart.series.length, barW = Math.min(54, slotW * 0.52);
+                const cx = PAD.l + slotW * (index + 0.5), barH = plotH * (1 - d / DISTANCE_CHART_MAX_CM);
+                const color = d < DISTANCE_ALERT_CM ? DISTANCE_ALERT_COLOR : s.color;
+                ctx.fillStyle = color; ctx.shadowColor = color; ctx.shadowBlur = 8;
+                ctx.fillRect(cx - barW / 2, PAD.t + plotH - barH, barW, barH);
                 ctx.shadowBlur = 0;
             });
-
             ctx.restore();
-
-            ctx.textAlign = "center";
-            ctx.textBaseline = "alphabetic";
-            ctx.fillStyle = "#a8987a";
+            ctx.textAlign = "center"; ctx.textBaseline = "alphabetic"; ctx.fillStyle = "#a8987a";
             chart.series.forEach((s, index) => {
-                const slotWidth = plotW / chart.series.length;
-                ctx.fillText(s.label, PAD.l + slotWidth * (index + 0.5), h - 5);
+                const slotW = plotW / chart.series.length;
+                ctx.fillText(s.label, PAD.l + slotW * (index + 0.5), h - 5);
             });
             return;
         }
 
-        let dMin = Infinity;
-        let dMax = -Infinity;
-
+        let dMin = Infinity, dMax = -Infinity;
         chart.series.forEach((s) => {
             while (s.points.length > 1 && s.points[1].t < t0) s.points.shift();
-            s.points.forEach((p) => {
-                if (p.v < dMin) dMin = p.v;
-                if (p.v > dMax) dMax = p.v;
-            });
+            s.points.forEach((p) => { if (p.v < dMin) dMin = p.v; if (p.v > dMax) dMax = p.v; });
         });
-
         drawTimeAxis(ctx, w, h);
         if (!isFinite(dMin)) return;
 
-        let lo = dMin;
-        let hi = dMax;
-        if (lo === hi) { lo -= 1; hi += 1; }
-        else { const pad = (hi - lo) * 0.1; lo -= pad; hi += pad; }
+        let lo = dMin, hi = dMax;
+        if (lo === hi) { lo -= 1; hi += 1; } else { const pad = (hi - lo) * 0.1; lo -= pad; hi += pad; }
         if (def.min !== undefined) lo = Math.min(def.min, dMin);
         if (def.max !== undefined) hi = Math.max(def.max, dMax);
-
         const valueToY = (v) => PAD.t + plotH * (1 - (v - lo) / (hi - lo));
 
-        ctx.textAlign = "right";
-        ctx.textBaseline = "middle";
+        ctx.textAlign = "right"; ctx.textBaseline = "middle";
         [hi, (hi + lo) / 2, lo].forEach((v) => {
             const y = Math.round(valueToY(v)) + 0.5;
-            ctx.strokeStyle = "rgba(245, 183, 43, 0.12)";
-            ctx.beginPath();
-            ctx.moveTo(PAD.l, y);
-            ctx.lineTo(w - PAD.r, y);
-            ctx.stroke();
+            ctx.strokeStyle = "rgba(245,183,43,0.12)";
+            ctx.beginPath(); ctx.moveTo(PAD.l, y); ctx.lineTo(w - PAD.r, y); ctx.stroke();
             ctx.fillStyle = "#a8987a";
             ctx.fillText(formatNumber(Number(v.toFixed(2))), PAD.l - 6, y);
         });
 
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(PAD.l, PAD.t, w - PAD.l - PAD.r, plotH);
-        ctx.clip();
-
+        ctx.save(); ctx.beginPath(); ctx.rect(PAD.l, PAD.t, w - PAD.l - PAD.r, plotH); ctx.clip();
         chart.series.forEach((s) => {
             if (s.points.length === 0) return;
-            ctx.strokeStyle = s.color;
-            ctx.lineWidth = 1.8;
-            ctx.lineJoin = "round";
-            ctx.beginPath();
+            ctx.strokeStyle = s.color; ctx.lineWidth = 1.8; ctx.lineJoin = "round"; ctx.beginPath();
             s.points.forEach((p, i) => {
-                const x = timeToX(p.t, now, w);
-                const y = valueToY(p.v);
-                if (i === 0) ctx.moveTo(x, y);
-                else ctx.lineTo(x, y);
+                const x = timeToX(p.t, now, w), y = valueToY(p.v);
+                if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
             });
-            ctx.shadowColor = s.color;
-            ctx.shadowBlur = 6;
-            ctx.stroke();
-            ctx.shadowBlur = 0;
-
+            ctx.shadowColor = s.color; ctx.shadowBlur = 6; ctx.stroke(); ctx.shadowBlur = 0;
             if (chart.series.length === 1) {
                 const last = s.points[s.points.length - 1];
                 ctx.lineTo(timeToX(last.t, now, w), PAD.t + plotH);
                 ctx.lineTo(timeToX(s.points[0].t, now, w), PAD.t + plotH);
                 ctx.closePath();
                 const grad = ctx.createLinearGradient(0, PAD.t, 0, PAD.t + plotH);
-                grad.addColorStop(0, s.color);
-                grad.addColorStop(1, "rgba(0, 0, 0, 0)");
-                ctx.globalAlpha = 0.28;
-                ctx.fillStyle = grad;
-                ctx.fill();
-                ctx.globalAlpha = 1;
+                grad.addColorStop(0, s.color); grad.addColorStop(1, "rgba(0,0,0,0)");
+                ctx.globalAlpha = 0.28; ctx.fillStyle = grad; ctx.fill(); ctx.globalAlpha = 1;
             }
         });
         ctx.restore();
     }
 
     function updateSensorLiveCard(data) {
-        if ("front" in data) {
-            const f = data.front;
-            liveFront.textContent = (typeof f === "number" && f > 0) ? f.toFixed(1) + " cm" : "-- cm";
-        }
-        if ("back" in data) {
-            const b = data.back;
-            liveBack.textContent = (typeof b === "number" && b > 0) ? b.toFixed(1) + " cm" : "-- cm";
-        }
+        if ("front" in data) liveFront.textContent = (typeof data.front === "number" && data.front > 0) ? data.front.toFixed(1) + " cm" : "-- cm";
+        if ("back" in data) liveBack.textContent = (typeof data.back === "number" && data.back > 0) ? data.back.toFixed(1) + " cm" : "-- cm";
         if ("mpu_ok" in data) {
             if (data.mpu_ok && typeof data.pitch === "number" && typeof data.roll === "number") {
                 const tStr = typeof data.temp === "number" ? data.temp.toFixed(1) + "°C" : "--";
@@ -1869,13 +1211,9 @@ HTML = r"""
         if (data.sensor_level) {
             const lv = String(data.sensor_level);
             liveLevel.textContent = lv;
-            if (lv === "AN TOAN") liveLevel.dataset.level = "ok";
-            else if (lv === "NGUY HIEM" || lv === "LOI") liveLevel.dataset.level = "bad";
-            else liveLevel.dataset.level = "warn";
+            liveLevel.dataset.level = (lv === "AN TOAN") ? "ok" : ((lv === "NGUY HIEM" || lv === "LOI") ? "bad" : "warn");
         }
-        if (data.sensor_status) {
-            liveSensorMsg.textContent = String(data.sensor_status);
-        }
+        if (data.sensor_status) liveSensorMsg.textContent = String(data.sensor_status);
         if (data.ml) {
             liveMlPill.textContent = data.ml.text || "ML: CHƯA CÓ TRẠNG THÁI";
             liveMlPill.dataset.level = data.ml.level || "warn";
@@ -1883,24 +1221,48 @@ HTML = r"""
         }
     }
 
+    function appendCleanSample(row) {
+        if (row.ax === null || row.ax === undefined || !isFinite(Number(row.ax))) return;
+        if (row.t_esp_ms !== null && row.t_esp_ms !== undefined && lastEspSampleTick !== null) {
+            const diff = row.t_esp_ms - lastEspSampleTick;
+            if (diff <= 0 && diff > -60000) return;
+        }
+        if (row.t_esp_ms !== null && row.t_esp_ms !== undefined) lastEspSampleTick = row.t_esp_ms;
+        sampleBuffer.push(row);
+        if (sampleBuffer.length > MAX_SAMPLE_BUFFER) sampleBuffer.shift();
+        updateSampleCounter();
+    }
+
     function pushTelemetrySamples(data) {
-        if ("front" in data || "mpu_ok" in data) {
-            sampleBuffer.push({
-                ts_ms: Date.now(),
-                front: data.front, back: data.back,
-                ax: data.ax, ay: data.ay, az: data.az,
-                gx: data.gx, gy: data.gy, gz: data.gz,
-                pitch: data.pitch, roll: data.roll, temp: data.temp
+        const now = Date.now();
+        const cmdVal = data.cmd || currentCmdState || "dung";
+        const autoVal = data.auto ? 1 : 0;
+        const rssiVal = ("rssi" in data && data.rssi !== null) ? data.rssi : (telemetry.rssi ?? null);
+        const frontVal = ("front" in data) ? data.front : (telemetry.front ?? null);
+        const backVal = ("back" in data) ? data.back : (telemetry.back ?? null);
+
+        if (Array.isArray(data.imu_batch) && data.imu_batch.length > 0) {
+            lastImuBatchAt = now;
+            data.imu_batch.forEach((s) => {
+                appendCleanSample({
+                    ts_ms: now, t_esp_ms: s.t ?? null, cmd: cmdVal, auto: autoVal, rssi: rssiVal,
+                    front: frontVal, back: backVal,
+                    ax: s.ax, ay: s.ay, az: s.az, gx: s.gx, gy: s.gy, gz: s.gz,
+                    pitch: s.pitch, roll: s.roll, a_mag: s.a_mag ?? null, g_mag: s.g_mag ?? null, temp: s.temp
+                });
             });
-            if (sampleBuffer.length > MAX_SAMPLE_BUFFER) sampleBuffer.shift();
+        } else if (data.mpu_ok === true && typeof data.ax === "number" && (now - lastImuBatchAt > 2000)) {
+            appendCleanSample({
+                ts_ms: now, t_esp_ms: data.t ?? null, cmd: cmdVal, auto: autoVal, rssi: rssiVal,
+                front: frontVal, back: backVal,
+                ax: data.ax, ay: data.ay, az: data.az, gx: data.gx, gy: data.gy, gz: data.gz,
+                pitch: data.pitch, roll: data.roll, a_mag: data.a_mag ?? null, g_mag: data.g_mag ?? null, temp: data.temp
+            });
         }
 
-        const now = Date.now();
         Object.keys(data).forEach((key) => {
             if (RESERVED_KEYS.includes(key) || !keyIndex[key]) return;
-            const raw = data[key];
-            const entry = keyIndex[key];
-
+            const raw = data[key], entry = keyIndex[key];
             if (key === "front" || key === "back") {
                 if (raw === null || raw === undefined || !isFinite(Number(raw)) || Number(raw) <= 0) {
                     entry.series.currentValue = null;
@@ -1914,7 +1276,6 @@ HTML = r"""
                 entry.series.labelEl.textContent = entry.series.label + " " + num.toFixed(1);
                 return;
             }
-
             const num = Number(raw);
             if (raw === null || raw === "" || !isFinite(num)) return;
             entry.series.points.push({ t: now, v: num });
@@ -1922,22 +1283,13 @@ HTML = r"""
         });
     }
 
-    function redrawCharts() {
-        Object.keys(seriesCharts).forEach((id) => drawSeriesChart(seriesCharts[id]));
-    }
-
+    function redrawCharts() { Object.keys(seriesCharts).forEach((id) => drawSeriesChart(seriesCharts[id])); }
     setInterval(redrawCharts, 300);
     window.addEventListener("resize", redrawCharts);
 
-    // ==========================================
-    // CAMERA LIVE STREAM (WS & MJPEG)
-    // ==========================================
+    // ===== CAMERA LIVE STREAM (WS & MJPEG) =====
     let camMode = CAMERA_URL.startsWith("ws") ? "ws" : "mjpeg";
-    let camWs = null;
-    let camReconnectTimer = null;
-    let camRendering = false;
-    let camFrames = 0;
-    let camLastFrameAt = 0;
+    let camWs = null, camReconnectTimer = null, camRendering = false, camFrames = 0, camLastFrameAt = 0;
 
     function setCameraTag(live, extra) {
         camTag.dataset.state = live ? "live" : "off";
@@ -1946,29 +1298,20 @@ HTML = r"""
 
     function stopCamera() {
         if (camReconnectTimer) { clearTimeout(camReconnectTimer); camReconnectTimer = null; }
-        if (camWs) {
-            try { camWs.onclose = null; camWs.onerror = null; camWs.close(); } catch (_) {}
-            camWs = null;
-        }
-        cam.onload = null;
-        cam.onerror = null;
-        cam.removeAttribute("src");
-        camRendering = false;
-        camFrames = 0;
+        if (camWs) { try { camWs.onclose = null; camWs.onerror = null; camWs.close(); } catch (_) {} camWs = null; }
+        cam.onload = null; cam.onerror = null; cam.removeAttribute("src");
+        camRendering = false; camFrames = 0;
     }
 
-    function reqNextCamFrame() {
-        if (camWs && camWs.readyState === WebSocket.OPEN) camWs.send("f");
-    }
+    function reqNextCamFrame() { if (camWs && camWs.readyState === WebSocket.OPEN) camWs.send("f"); }
 
     function sendCamCmd(cmd) {
         if (cmd === "qvga" || cmd === "vga") {
             document.getElementById("btnResQvga").classList.toggle("active", cmd === "qvga");
             document.getElementById("btnResVga").classList.toggle("active", cmd === "vga");
         }
-        if (camMode === "ws" && camWs && camWs.readyState === WebSocket.OPEN) {
-            camWs.send(cmd);
-        } else {
+        if (camMode === "ws" && camWs && camWs.readyState === WebSocket.OPEN) camWs.send(cmd);
+        else {
             try {
                 const u = new URL(CAMERA_MJPEG_URL);
                 fetch("http://" + u.hostname + "/cmd?act=" + encodeURIComponent(cmd), { mode: "no-cors" }).catch(() => {});
@@ -1976,26 +1319,19 @@ HTML = r"""
         }
     }
 
-    function toggleCamMode() {
-        camMode = (camMode === "ws") ? "mjpeg" : "ws";
-        startCamera();
-    }
+    function toggleCamMode() { camMode = (camMode === "ws") ? "mjpeg" : "ws"; startCamera(); }
 
     function startCamera() {
         stopCamera();
         btnCamMode.textContent = camMode === "ws" ? "WS" : "MJPEG";
         btnCamMode.classList.add("active");
-
         if (camMode === "ws") {
-            cam.style.display = "none";
-            camCanvas.style.display = "block";
-            camOverlay.style.display = "flex";
-            camOverlay.textContent = "Đang kết nối camera WebSocket...";
+            cam.style.display = "none"; camCanvas.style.display = "block";
+            camOverlay.style.display = "flex"; camOverlay.textContent = "Đang kết nối camera WebSocket...";
             setCameraTag(false);
 
             camWs = new WebSocket(CAMERA_URL);
             camWs.binaryType = "blob";
-
             camWs.onopen = () => {
                 camLastFrameAt = Date.now();
                 camOverlay.textContent = "Đã nối WS - đang chờ khung hình...";
@@ -2003,80 +1339,51 @@ HTML = r"""
                 camWs.send("t");
                 reqNextCamFrame();
             };
-
             camWs.onclose = () => {
                 setCameraTag(false);
                 camOverlay.style.display = "flex";
                 camOverlay.textContent = "Mất sóng camera (đang tự chụp vào PSRAM)...";
                 camReconnectTimer = setTimeout(startCamera, 2000);
             };
-
             camWs.onerror = () => { try { camWs.close(); } catch (_) {} };
-
             camWs.onmessage = (ev) => {
                 if (typeof ev.data === "string") {
-                    try {
-                        const d = JSON.parse(ev.data);
-                        if (d.err) setTimeout(reqNextCamFrame, 400);
-                    } catch (_) {}
+                    try { const d = JSON.parse(ev.data); if (d.err) setTimeout(reqNextCamFrame, 400); } catch (_) {}
                     return;
                 }
-
                 camLastFrameAt = Date.now();
                 if (camRendering) return;
                 camRendering = true;
-
                 const blob = ev.data;
                 if (window.createImageBitmap) {
                     createImageBitmap(blob).then((bmp) => {
                         if (camCanvas.width !== bmp.width || camCanvas.height !== bmp.height) {
-                            camCanvas.width = bmp.width;
-                            camCanvas.height = bmp.height;
+                            camCanvas.width = bmp.width; camCanvas.height = bmp.height;
                         }
-                        camCtx.drawImage(bmp, 0, 0);
-                        bmp.close();
-                        camOverlay.style.display = "none";
-                        camFrames += 1;
-                        camRendering = false;
+                        camCtx.drawImage(bmp, 0, 0); bmp.close();
+                        camOverlay.style.display = "none"; camFrames += 1; camRendering = false;
                         reqNextCamFrame();
-                    }).catch(() => {
-                        camRendering = false;
-                        setTimeout(reqNextCamFrame, 120);
-                    });
+                    }).catch(() => { camRendering = false; setTimeout(reqNextCamFrame, 120); });
                 } else {
-                    const url = URL.createObjectURL(blob);
-                    const img = new Image();
+                    const url = URL.createObjectURL(blob), img = new Image();
                     img.onload = () => {
-                        camCanvas.width = img.width;
-                        camCanvas.height = img.height;
-                        camCtx.drawImage(img, 0, 0);
-                        URL.revokeObjectURL(url);
-                        camOverlay.style.display = "none";
-                        camFrames += 1;
-                        camRendering = false;
+                        camCanvas.width = img.width; camCanvas.height = img.height;
+                        camCtx.drawImage(img, 0, 0); URL.revokeObjectURL(url);
+                        camOverlay.style.display = "none"; camFrames += 1; camRendering = false;
                         reqNextCamFrame();
                     };
-                    img.onerror = () => {
-                        URL.revokeObjectURL(url);
-                        camRendering = false;
-                        setTimeout(reqNextCamFrame, 120);
-                    };
+                    img.onerror = () => { URL.revokeObjectURL(url); camRendering = false; setTimeout(reqNextCamFrame, 120); };
                     img.src = url;
                 }
             };
         } else {
-            camCanvas.style.display = "none";
-            cam.style.display = "block";
-            camOverlay.style.display = "flex";
-            camOverlay.textContent = "Đang kết nối camera MJPEG...";
+            camCanvas.style.display = "none"; cam.style.display = "block";
+            camOverlay.style.display = "flex"; camOverlay.textContent = "Đang kết nối camera MJPEG...";
             setCameraTag(false);
-
             cam.onload = () => { camOverlay.style.display = "none"; setCameraTag(true, "MJPEG"); };
             cam.onerror = () => {
-                camOverlay.style.display = "flex";
-                camOverlay.textContent = "Không có hình MJPEG - đang thử lại...";
-                setCameraTag(false);
-                camReconnectTimer = setTimeout(startCamera, 3000);
+                camOverlay.style.display = "flex"; camOverlay.textContent = "Không có hình MJPEG - đang thử lại...";
+                setCameraTag(false); camReconnectTimer = setTimeout(startCamera, 3000);
             };
             cam.src = CAMERA_MJPEG_URL + "?t=" + Date.now();
         }
@@ -2084,8 +1391,7 @@ HTML = r"""
 
     setInterval(() => {
         if (camMode !== "ws") return;
-        const fps = camFrames;
-        camFrames = 0;
+        const fps = camFrames; camFrames = 0;
         if (camWs && camWs.readyState === WebSocket.OPEN) {
             const idle = Date.now() - camLastFrameAt;
             if (fps > 0) setCameraTag(true, fps + " FPS");
@@ -2094,11 +1400,9 @@ HTML = r"""
         }
     }, 1000);
 
-    // ==========================================
-    // DASHBOARD & TELEMETRY
-    // ==========================================
+    // ===== DASHBOARD & TELEMETRY =====
     function updateCommandDashboard(command, source) {
-        commandCount += 1;
+        currentCmdState = command; commandCount += 1;
         dashCmd.textContent = command;
         dashCmd.dataset.state = command === "dung" ? "stop" : "run";
         dashSource.textContent = source || "-";
@@ -2108,12 +1412,8 @@ HTML = r"""
     }
 
     const FIELD_LABELS = {
-        front: "Cảm biến trước",
-        back: "Cảm biến sau",
-        rssi: "Cường độ WiFi",
-        sensor_level: "Mức cảnh báo",
-        sensor_status: "Trạng thái",
-        mpu_ok: "MPU6050",
+        front: "Cảm biến trước", back: "Cảm biến sau", rssi: "Cường độ WiFi",
+        sensor_level: "Mức cảnh báo", sensor_status: "Trạng thái", mpu_ok: "MPU6050",
         ax: "Gia tốc X", ay: "Gia tốc Y", az: "Gia tốc Z",
         gx: "Con quay X", gy: "Con quay Y", gz: "Con quay Z",
         pitch: "Góc Pitch", roll: "Góc Roll", temp: "Nhiệt độ MPU"
@@ -2121,20 +1421,12 @@ HTML = r"""
 
     function renderTelemetry() {
         const keys = Object.keys(FIELD_LABELS).filter((k) => k in telemetry);
-        if (keys.length === 0) {
-            telemetryElement.className = "muted";
-            telemetryElement.textContent = "Chưa nhận dữ liệu";
-            return;
-        }
-        telemetryElement.className = "";
-        telemetryElement.innerHTML = "";
+        if (keys.length === 0) { telemetryElement.className = "muted"; telemetryElement.textContent = "Chưa nhận dữ liệu"; return; }
+        telemetryElement.className = ""; telemetryElement.innerHTML = "";
         keys.forEach((key) => {
-            const row = document.createElement("div");
-            row.className = "row";
-            const name = document.createElement("span");
-            name.textContent = FIELD_LABELS[key] || key;
-            const value = document.createElement("span");
-            const raw = telemetry[key];
+            const row = document.createElement("div"); row.className = "row";
+            const name = document.createElement("span"); name.textContent = FIELD_LABELS[key] || key;
+            const value = document.createElement("span"); const raw = telemetry[key];
             if (key === "front" || key === "back") value.textContent = (typeof raw === "number" && raw > 0) ? raw.toFixed(1) + " cm" : "--";
             else if (key === "rssi") value.textContent = (typeof raw === "number") ? raw + " dBm" : "--";
             else if (key === "mpu_ok") value.textContent = raw ? "Đã kết nối" : "Chưa nhận";
@@ -2143,61 +1435,37 @@ HTML = r"""
             else if (key === "pitch" || key === "roll") value.textContent = (typeof raw === "number") ? raw.toFixed(1) + " °" : "--";
             else if (key === "temp") value.textContent = (typeof raw === "number") ? raw.toFixed(1) + " °C" : "--";
             else value.textContent = (raw === null || raw === undefined || raw === "") ? "--" : String(raw);
-            row.appendChild(name);
-            row.appendChild(value);
-            telemetryElement.appendChild(row);
+            row.appendChild(name); row.appendChild(value); telemetryElement.appendChild(row);
         });
     }
 
     function connectUI() {
         ws = new WebSocket("ws://" + location.host + "/ws/ui");
-
-        ws.onopen = () => {
-            setBadge(uiStatus, "Đã kết nối");
-            sendCommand("dung");
-        };
-
+        ws.onopen = () => { setBadge(uiStatus, "Đã kết nối"); sendCommand("dung"); };
         ws.onmessage = (event) => {
             try {
                 const data = JSON.parse(event.data);
-
                 if (data.status) {
                     if (data.status.includes("ESP32 da ket noi")) setBadge(dashEsp, "Đã kết nối");
                     if (data.status.includes("ESP32 mat ket noi")) setBadge(dashEsp, "Mất kết nối");
                 }
-
                 if (data.controller) {
                     pyControllerConnected = data.controller.startsWith("Đã kết nối");
                     setBadge(dashController, data.controller);
                 }
-
-                if (data.active_cmd) {
-                    updateCommandDashboard(data.active_cmd, data.source);
-                }
-
-                if (data.cam_offline) {
-                    renderOfflineState(data.cam_offline);
-                }
-
+                if (data.active_cmd) updateCommandDashboard(data.active_cmd, data.source);
+                if (data.cam_offline) renderOfflineState(data.cam_offline);
                 updateSensorLiveCard(data);
-
                 Object.keys(data).forEach((key) => {
-                    if (!["status", "controller", "active_cmd", "source", "cam_offline", "ml"].includes(key)) {
+                    if (!["status", "controller", "active_cmd", "source", "cam_offline", "ml", "imu_batch"].includes(key)) {
                         telemetry[key] = data[key];
                     }
                 });
                 renderTelemetry();
                 pushTelemetrySamples(data);
-            } catch (err) {
-                addLog("Lỗi JSON: " + err);
-            }
+            } catch (err) { addLog("Lỗi JSON: " + err); }
         };
-
-        ws.onclose = () => {
-            setBadge(uiStatus, "Mất kết nối");
-            activePointerId = null;
-            setTimeout(connectUI, 2000);
-        };
+        ws.onclose = () => { setBadge(uiStatus, "Mất kết nối"); activePointerId = null; setTimeout(connectUI, 2000); };
     }
 
     function sendCommand(command) {
@@ -2207,8 +1475,7 @@ HTML = r"""
 
     function stopActiveControl(pointerId) {
         if (activePointerId === null || activePointerId !== pointerId) return;
-        activePointerId = null;
-        sendCommand("dung");
+        activePointerId = null; sendCommand("dung");
     }
 
     document.querySelectorAll(".controls button[data-command]").forEach((button) => {
@@ -2225,52 +1492,103 @@ HTML = r"""
         button.addEventListener("lostpointercapture", (e) => stopActiveControl(e.pointerId));
     });
 
-    // Dự phòng Web Gamepad API (tự kích hoạt nếu pygame chưa nối được tay cầm)
-    let webPadLastCmd = "dung";
-    let webPadLastSent = 0;
-
+    // Dự phòng Web Gamepad API (có hysteresis chống nhảy chéo)
+    let webPadLastCmd = "dung", webPadLastSent = 0;
     setInterval(() => {
         if (pyControllerConnected) return;
         const pads = navigator.getGamepads ? navigator.getGamepads() : [];
         let pad = null;
-        for (let i = 0; i < pads.length; i++) {
-            if (pads[i] && pads[i].connected) { pad = pads[i]; break; }
-        }
+        for (let i = 0; i < pads.length; i++) { if (pads[i] && pads[i].connected) { pad = pads[i]; break; } }
         if (!pad) return;
 
         setBadge(dashController, "Đã kết nối (Web)");
         const btn = (idx) => !!(pad.buttons[idx] && pad.buttons[idx].pressed);
-        let cmd = "dung";
-        let estop = false;
-
+        let cmd = "dung", estop = false;
         if (btn(0) || btn(1)) { cmd = "dung"; estop = true; }
         else if (btn(12)) cmd = "len";
         else if (btn(13)) cmd = "xuong";
         else if (btn(14)) cmd = "trai";
         else if (btn(15)) cmd = "phai";
         else {
-            const ax = pad.axes[0] || 0;
-            const ay = pad.axes[1] || 0;
+            const xAxis = pad.axes[0] || 0, yAxis = pad.axes[1] || 0;
+            const ax = Math.abs(xAxis), ay = Math.abs(yAxis);
             const th = webPadLastCmd !== "dung" ? 0.22 : 0.35;
-            if (Math.max(Math.abs(ax), Math.abs(ay)) >= th) {
-                cmd = Math.abs(ay) >= Math.abs(ax) ? (ay < 0 ? "len" : "xuong") : (ax < 0 ? "trai" : "phai");
+            if (Math.max(ax, ay) >= th) {
+                if ((webPadLastCmd === "len" || webPadLastCmd === "xuong") && ax < ay * 1.35) cmd = yAxis < 0 ? "len" : "xuong";
+                else if ((webPadLastCmd === "trai" || webPadLastCmd === "phai") && ay < ax * 1.35) cmd = xAxis < 0 ? "trai" : "phai";
+                else cmd = ay >= ax ? (yAxis < 0 ? "len" : "xuong") : (xAxis < 0 ? "trai" : "phai");
             }
         }
-
         const now = performance.now();
         if (estop && (webPadLastCmd !== "dung" || now - webPadLastSent >= 300)) {
-            webPadLastCmd = "dung";
-            webPadLastSent = now;
-            sendCommand("dung");
-        } else if (cmd !== webPadLastCmd && (cmd === "dung" || now - webPadLastSent >= 100)) {
-            webPadLastCmd = cmd;
-            webPadLastSent = now;
-            sendCommand(cmd);
+            webPadLastCmd = "dung"; webPadLastSent = now; sendCommand("dung");
+        } else if (cmd !== webPadLastCmd && (cmd === "dung" || now - webPadLastSent >= 250)) {
+            webPadLastCmd = cmd; webPadLastSent = now; sendCommand(cmd);
         }
     }, 33);
 
-    window.addEventListener("blur", () => { if (activePointerId !== null) stopActiveControl(activePointerId); });
-    document.addEventListener("visibilitychange", () => { if (document.hidden && activePointerId !== null) stopActiveControl(activePointerId); });
+    // Điều khiển bằng phím mũi tên (↑ ↓ ← →) và phím Space để dừng khẩn cấp
+    const KEY_TO_CMD = {
+        ArrowUp: "len",
+        ArrowDown: "xuong",
+        ArrowLeft: "trai",
+        ArrowRight: "phai",
+    };
+    const pressedArrowKeys = [];
+
+    function syncKeyboardDrive() {
+        const nextCmd = pressedArrowKeys.length > 0
+            ? KEY_TO_CMD[pressedArrowKeys[pressedArrowKeys.length - 1]]
+            : "dung";
+        sendCommand(nextCmd);
+    }
+
+    function clearKeyboardDrive(shouldStop) {
+        if (pressedArrowKeys.length === 0) return;
+        pressedArrowKeys.length = 0;
+        if (shouldStop) sendCommand("dung");
+    }
+
+    window.addEventListener("keydown", (event) => {
+        if (event.target && ["INPUT", "TEXTAREA", "SELECT"].includes(event.target.tagName)) return;
+
+        if (event.code === "Space" || event.key === " ") {
+            event.preventDefault();
+            pressedArrowKeys.length = 0;
+            sendCommand("dung");
+            return;
+        }
+
+        if (!(event.key in KEY_TO_CMD)) return;
+        event.preventDefault();
+        if (event.repeat) return;
+
+        const idx = pressedArrowKeys.indexOf(event.key);
+        if (idx !== -1) pressedArrowKeys.splice(idx, 1);
+        pressedArrowKeys.push(event.key);
+        syncKeyboardDrive();
+    });
+
+    window.addEventListener("keyup", (event) => {
+        if (!(event.key in KEY_TO_CMD)) return;
+        event.preventDefault();
+        const idx = pressedArrowKeys.indexOf(event.key);
+        if (idx !== -1) {
+            pressedArrowKeys.splice(idx, 1);
+            syncKeyboardDrive();
+        }
+    });
+
+    window.addEventListener("blur", () => {
+        if (activePointerId !== null) stopActiveControl(activePointerId);
+        clearKeyboardDrive(true);
+    });
+    document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+            if (activePointerId !== null) stopActiveControl(activePointerId);
+            clearKeyboardDrive(true);
+        }
+    });
 
     highlightKey("dung");
     redrawCharts();
@@ -2305,11 +1623,7 @@ def list_saved_offline_images(limit=30):
         total += len(files)
         for fname in sorted(files, reverse=True):
             if len(items) < limit:
-                items.append({
-                    "day": day,
-                    "name": fname,
-                    "url": f"/offline/{day}/{fname}"
-                })
+                items.append({"day": day, "name": fname, "url": f"/offline/{day}/{fname}"})
     return items, total
 
 
@@ -2349,40 +1663,44 @@ async def handle_sensor_payload(data, source="WS"):
     lv = data.get("level") or data.get("alert")
     st = data.get("status") or data.get("msg") or ""
 
-    # Tu suy luan muc canh bao neu ESP32 chua gui truong level
     if not lv:
         f_num = front if isinstance(front, (int, float)) else 999
         r_num = rear if isinstance(rear, (int, float)) else 999
-        if f_num < 10 or r_num < 10:
+        if f_num < 35 or r_num < 35:
             lv = "NGUY HIEM"
-            st = st or "Vật cản quá sát (< 10 cm)"
-        elif f_num < 12 or r_num < 12:
+            st = st or "Vật cản quá sát (< 35 cm)"
+        elif f_num < 40 or r_num < 40:
             lv = "CANH BAO"
-            st = st or "Vào vùng cảnh báo (< 12 cm)"
+            st = st or "Vào vùng cảnh báo (< 40 cm)"
         else:
             lv = "AN TOAN"
             st = st or "Đường thoáng - sẵn sàng"
 
     payload = {
+        "t": data.get("t"),
+        "cmd": data.get("cmd") or active_cmd,
+        "auto": bool(data.get("auto")),
         "front": front,
         "back": rear,
         "sensor_level": lv,
-        "sensor_status": st
+        "sensor_status": st,
     }
+    if data.get("rssi") is not None:
+        payload["rssi"] = data.get("rssi")
 
     mpu = data.get("mpu")
     if isinstance(mpu, dict):
         mpu_ok = bool(mpu.get("ok") or mpu.get("mpu"))
         payload["mpu_ok"] = mpu_ok
         if mpu_ok:
-            for k in ("ax", "ay", "az", "gx", "gy", "gz", "pitch", "roll", "temp"):
+            for k in IMU_KEYS:
                 if k in mpu and mpu[k] is not None:
                     payload[k] = mpu[k]
     elif "mpu_ok" in data:
         mpu_ok = bool(data.get("mpu_ok"))
         payload["mpu_ok"] = mpu_ok
         if mpu_ok:
-            for k in ("ax", "ay", "az", "gx", "gy", "gz", "pitch", "roll", "temp"):
+            for k in IMU_KEYS:
                 if k in data and data[k] is not None:
                     payload[k] = data[k]
 
@@ -2394,6 +1712,45 @@ async def handle_sensor_payload(data, source="WS"):
         last_logged_level = lv
         log(f"SENSOR ({source}) -> Truoc: {front} | Sau: {rear} | MPU: {payload.get('mpu_ok')} | Muc: {lv}")
 
+    await broadcast(payload)
+
+
+async def handle_imu_batch_payload(data):
+    """Đẩy gói imu 25Hz sang UI để vẽ biểu đồ và ghi bộ đệm 19 cột CSV."""
+    global latest_sensor, last_sensor_rx
+
+    samples = data.get("data")
+    if not isinstance(samples, list) or not samples:
+        return
+
+    last_s = samples[-1]
+    front = data.get("front")
+    rear = data.get("rear") if "rear" in data else data.get("back")
+    cmd_val = data.get("cmd") or active_cmd
+    auto_flag = bool(data.get("auto"))
+    rssi_val = data.get("rssi") if data.get("rssi") is not None else latest_rssi
+
+    payload = {
+        "imu_batch": samples,
+        "t": last_s.get("t"),
+        "cmd": cmd_val,
+        "auto": auto_flag,
+        "front": front,
+        "back": rear,
+        "mpu_ok": True,
+        **{k: last_s.get(k) for k in IMU_KEYS},
+    }
+    if rssi_val is not None:
+        payload["rssi"] = rssi_val
+
+    if latest_sensor is not None:
+        if "sensor_level" in latest_sensor:
+            payload["sensor_level"] = latest_sensor["sensor_level"]
+        if "sensor_status" in latest_sensor:
+            payload["sensor_status"] = latest_sensor["sensor_status"]
+
+    latest_sensor = {k: v for k, v in payload.items() if k != "imu_batch"}
+    last_sensor_rx = time.monotonic()
     await broadcast(payload)
 
 
@@ -2412,14 +1769,12 @@ async def camera_offline_sync_loop():
             now = time.monotonic()
 
             try:
-                # 1. Dong bo dong ho thuc moi 30s de anh offline co dung gio-phut-giay
                 if now - last_time_sync >= 30.0:
                     epoch_now = int(time.time())
                     async with session.get(f"{CAMERA_HTTP_BASE}/cmd?act=sync:{epoch_now}") as r:
                         if r.status == 200:
                             last_time_sync = now
 
-                # 2. Hoi danh sach anh dang dem trong PSRAM cua S3-CAM
                 async with session.get(f"{CAMERA_HTTP_BASE}/offline/list") as resp:
                     if resp.status != 200:
                         continue
@@ -2547,7 +1902,7 @@ async def http_sensor_fallback_loop():
     timeout = aiohttp.ClientTimeout(total=1.5)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         while True:
-            await asyncio.sleep(0.6)
+            await asyncio.sleep(0.8)
             if time.monotonic() - last_sensor_rx <= 2.0:
                 continue
             try:
@@ -2603,7 +1958,7 @@ async def wifi_rssi_loop():
 
 
 # ==========================================
-# CONTROLLER (XBOX / PS / USB)
+# CONTROLLER (XBOX / PS / USB - CÓ HYSTERESIS CHỐNG NHẢY CHÉO)
 # ==========================================
 
 def get_controller_command(joystick, current):
@@ -2620,12 +1975,18 @@ def get_controller_command(joystick, current):
 
     x_axis = joystick.get_axis(0) if joystick.get_numaxes() > 0 else 0.0
     y_axis = joystick.get_axis(1) if joystick.get_numaxes() > 1 else 0.0
+    ax, ay = abs(x_axis), abs(y_axis)
 
     threshold = OFF_THRESHOLD if current != "dung" else ON_THRESHOLD
-    if max(abs(x_axis), abs(y_axis)) < threshold:
+    if max(ax, ay) < threshold:
         return "dung", False
 
-    if abs(y_axis) >= abs(x_axis):
+    if current in ("len", "xuong") and ax < ay * 1.35:
+        return ("len" if y_axis < 0 else "xuong"), False
+    if current in ("trai", "phai") and ay < ax * 1.35:
+        return ("trai" if x_axis < 0 else "phai"), False
+
+    if ay >= ax:
         return ("len" if y_axis < 0 else "xuong"), False
     return ("trai" if x_axis < 0 else "phai"), False
 
@@ -2828,7 +2189,7 @@ async def ws_ui(request):
 
 
 # ==========================================
-# ESP32 WEBSOCKET CLIENT LOOP
+# ESP32 WEBSOCKET CLIENT LOOP (25Hz SUB)
 # ==========================================
 
 async def esp_loop():
@@ -2849,10 +2210,16 @@ async def esp_loop():
                 ) as ws:
                     esp = ws
                     connected = True
-                    log("ESP32 CONNECTED")
+                    log("ESP32 CONNECTED (SUBSCRIBING 25Hz IMU)")
                     await broadcast({"status": "ESP32 da ket noi"})
                     reset_ml_stream()
-                    await broadcast({"ml": ml_status})
+                    if ml_model is not None:
+                        await publish_ml_status(
+                            "ML: SẴN SÀNG", "ok",
+                            "Chờ xe chạy tiến/lùi để phân tích",
+                        )
+                    else:
+                        await broadcast({"ml": ml_status})
                     await send_to_esp('{"cmd":"sensor"}')
                     await send_to_esp('{"cmd":"sub"}')
 
@@ -2865,6 +2232,7 @@ async def esp_loop():
                                 if msg_type == "imu":
                                     record_imu(data)
                                     await process_ml_packet(data)
+                                    await handle_imu_batch_payload(data)
                                     continue
 
                                 if msg_type == "sensor":
@@ -2921,6 +2289,8 @@ async def esp_loop():
                         elif msg.type in (WSMsgType.ERROR, WSMsgType.CLOSED, WSMsgType.CLOSE):
                             break
 
+                    log("ESP32 CLOSED | code:", ws.close_code, "| exc:", repr(ws.exception()))
+
             except Exception as e:
                 log("ESP32 CONNECTION ERROR:", repr(e))
             finally:
@@ -2959,6 +2329,7 @@ async def background(app):
             log(
                 "STATUS | ESP32:", connected,
                 "| F:", f_val, "| R:", r_val, "| MPU:", mpu_val,
+                "| ML:", ml_status["text"],
                 "| CAM ANR:", cam_offline_state["online"],
                 "| BUF:", cam_offline_state["buffered"]
             )
@@ -2999,5 +2370,5 @@ app.cleanup_ctx.append(background)
 
 
 if __name__ == "__main__":
-    log("STARTING ESP32 CAR UI v5 (PSRAM ANR + AUTO SAFETY + MPU6050 + CONTROLLER)")
+    log("STARTING ESP32 CAR UI (ML V2 + 25Hz 19-COL CSV + AUTO 35CM + ARROWS + PSRAM ANR)")
     web.run_app(app, host=UI_HOST, port=UI_PORT)
